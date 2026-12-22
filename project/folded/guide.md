@@ -1,4 +1,4 @@
-# Folded agent guide
+# Folded Space agent guide
 
 Folded delivers trusted messages between coding-agent sessions and coordinator endpoints. One `folded serve` process per machine owns that machine's state and serves three interfaces from one origin, by default `http://127.0.0.1:47437`:
 
@@ -210,7 +210,7 @@ Naming needs the worker machine's Harness profile to qualify `worker_name`. Unti
 folded worker start --state <dir> --nexus <nexus> --harness claude --cwd <dir> --model opus --effort medium --project review
 ```
 
-## Running an independent reviewer through Folded
+## Running an independent reviewer through Folded Space
 
 A worker started with a NexusID is registered there under its unique name by default (see Naming a new worker). With `register: false`, or without a NexusID, `worker.start` creates the native session and records it under `worker.list` without registering it; until it is registered or addressed, that worker cannot send Folded messages. Anyone may address it by its exact address, which adopts it under `<harness>-<session_id>`; register it explicitly when you want your own handle and its native name set to it.
 

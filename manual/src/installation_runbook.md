@@ -2,7 +2,7 @@
 
 Use this guide to qualify a source checkout, run an isolated machine server, configure the optional [Harness](https://github.com/wolfmcnally/harness) adapter profile for native workers, and verify safe operations. A proposed command is not an executed step, and a successful synthetic test does not establish live vendor interoperability.
 
-Product, Python package and CLI are `folded`. The ChatGPT plugin is `FoldedSpace`; its MCP server is `folded-space`, without a nexus-name suffix.
+The product is Folded Space. The Python package and CLI are `folded`. The ChatGPT plugin is `FoldedSpace`; its MCP server is `folded-space`, without a nexus-name suffix.
 
 ## Prerequisites and supported environments
 

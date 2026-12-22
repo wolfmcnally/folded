@@ -1,4 +1,4 @@
-# folded
+# Folded Space
 
 Trusted message delivery for native coding-agent threads and FoldedSpace coordinator endpoints. The package and CLI are `folded`; the MCP server is `folded-space`.
 
