@@ -6,7 +6,7 @@ The product is Folded Space. The Python package and CLI are `folded`. The ChatGP
 
 ## Prerequisites and supported environments
 
-`folded` `0.1.0` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
+`folded` `0.1.1` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
 
 | Requirement | Details |
 |---|---|
@@ -20,7 +20,7 @@ The product is Folded Space. The Python package and CLI are `folded`. The ChatGP
 Clone the repository, provision the isolated virtual environment in `project/.venv`, and verify the CLI and disposable loopback walkthrough:
 
 ```sh
-git clone --branch v0.1.0 https://github.com/wolfmcnally/folded.git
+git clone --branch v0.1.1 https://github.com/wolfmcnally/folded.git
 ```
 
 ```sh
@@ -163,6 +163,12 @@ To export a fresh portable ChatGPT plugin bundle (containing `plugin.json`, `mcp
 ```
 
 Export refuses an existing directory without modifying its files. Verify that the exported `mcp.json` URL and `README.md` access notes match your actual reachable HTTPS endpoint before connecting it in ChatGPT.
+
+### Optional external MCP tunnels
+
+If you connect a remote client such as ChatGPT to your Folded MCP endpoint through an optional external tunnel such as OpenAI Secure MCP Tunnel, treat that tunnel as a separate component outside Folded Space. Folded does not install, manage, supervise or restart external tunnel clients, and an ordinary background tunnel process may exit during a host logout or reboot even when Folded itself restarts and remains healthy.
+
+To separate Folded health from tunnel connectivity, check Folded's own `/health` endpoint on the host first; if Folded responds normally while remote MCP clients cannot reach it, inspect the tunnel client's own status and health endpoints rather than restarting Folded or its workers. For reboot recovery or service supervision, consult the tunnel provider's supported operator guidance and verify both Folded `/health` and external tunnel readiness after login or reboot while respecting any intentional operator stop or park.
 
 ## Native interoperability checks and safe restarts
 
