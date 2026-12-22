@@ -2,7 +2,9 @@
 
 > **Preview:** Folded Space is in early preview (`0.1.0`, source-available Git checkout; there is no public package registry or binary installer channel yet). Features, commands and tool schemas may change without notice, and no guarantees are made. Feedback is welcome via [GitHub Issues](https://github.com/wolfmcnally/folded/issues).
 
-Folded Space lets people and AI workers send messages and hand off work on the same machine or across machines. You address the worker directly, not its terminal window, and can follow up with the same worker or check whether a message reached it.
+**One point of contact for many agents, across harnesses and machines.** With Folded Space, you can ask a single **Chief-of-Staff / Factotum** to assign work, follow up, and gather results from agents running in different harnesses on different devices. A **ChatGPT Dot** can fill that role today through the FoldedSpace MCP connector.
+
+The coordinator addresses each worker by its session, not its terminal window. The nexus queues and routes messages; each worker stays in its own harness, with its native permissions intact.
 
 A delivered message reached its destination; that does not establish that its requested work completed. Workers report progress and completion in ordinary messages. The product is Folded Space. The Python package and CLI are `folded`. The ChatGPT plugin is `FoldedSpace`, and its MCP server is `folded-space`, without a nexus-name qualification.
 
