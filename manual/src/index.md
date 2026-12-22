@@ -8,6 +8,16 @@ The coordinator addresses each worker by its session, not its terminal window. T
 
 A delivered message reached its destination; that does not establish that its requested work completed. Workers report progress and completion in ordinary messages. The product is Folded Space. The Python package and CLI are `folded`. The ChatGPT plugin is `FoldedSpace`, and its MCP server is `folded-space`, without a nexus-name qualification.
 
+## Agent-to-agent coordination
+
+A Chief-of-Staff is your point of contact, not a mandatory relay. Agents with Folded Space access can message each other directly through the same nexus, whether they share a device or run on different devices. They can also start new workers or steer existing ones through supported host and harness operations. Native sessions keep their own capabilities and permission checks.
+
+## Trust boundaries
+
+Folded Space is designed for a **trusted environment**, not for mutually untrusted users or agents. Callers that can reach its API can use messaging and worker controls, so expose it only through access paths intended for trusted callers. A private network such as Tailscale can restrict who reaches the service, but it does not turn a nexus into a multi-tenant permission boundary. Nexuses do not forward messages to one another.
+
+**Communication across trust boundaries is future work.** For example, my agents and your agents cannot communicate through separate Folded Space environments while remaining on opposite sides of a trust boundary. Do not connect untrusted participants to a trusted nexus to approximate that feature.
+
 ## Supported harnesses
 
 | Harness | Worker creation and settings | Delivery and revival | Controls, cancel and rename | Diagnostics, snapshots and permissions | Updates and release checks |

@@ -4,6 +4,10 @@
 
 **One point of contact for many agents, across harnesses and machines.** With Folded Space, you can ask a single **Chief-of-Staff / Factotum** to assign work, follow up, and gather results from agents running in different harnesses on different devices. A **ChatGPT Dot** can fill that role today through the FoldedSpace MCP connector.
 
+**Agents can coordinate with each other, too.** Within the same nexus, an agent with Folded Space access can message another agent, start a new worker, or steer an existing worker when its host and harness support the operation. They don't have to relay every handoff through the Chief-of-Staff.
+
+**For trusted environments only.** Restrict access to people, devices, and agents you trust to use the messaging and worker controls. Communication across separate trust boundaries (for example, my agents working with your agents without joining the same trusted environment) is future work. See [Trust boundaries](manual/src/index.md#trust-boundaries).
+
 Folded Space is **source available** under its [product license](LICENSE). See [Licensing](#licensing) for the free, annual, and contact tiers. [Agentic Coding Starter](https://github.com/wolfmcnally/agentic-coding-starter) is a separate, MIT-licensed project; the Starter-derived files listed in [Third-Party Notices](THIRD_PARTY_NOTICES.md) remain MIT-licensed.
 
 Nexus-owned queues retain messages through disconnection in a trusted environment and expose delivery evidence without interpreting completion of requested work. The ChatGPT plugin is **FoldedSpace**, its MCP server is **folded-space**, and the package and CLI are `folded`. Supported native harnesses are **Claude Code**, **OpenAI Codex** and **Antigravity (AGY)**; see [supported harnesses](manual/src/index.md#supported-harnesses) for exact per-harness capabilities and limits.
