@@ -20,7 +20,7 @@ The product is Folded Space. The Python package and CLI are `folded`. The ChatGP
 Clone the repository, provision the isolated virtual environment in `project/.venv`, and verify the CLI and disposable loopback walkthrough:
 
 ```sh
-git clone https://github.com/wolfmcnally/folded.git
+git clone --branch v0.1.0 https://github.com/wolfmcnally/folded.git
 ```
 
 ```sh

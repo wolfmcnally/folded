@@ -19,7 +19,7 @@ See [global instructions for agents](manual/src/installation_runbook.md#global-i
 folded `0.1.0` is distributed as a Git source checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no PyPI or binary installer channel yet). Prerequisites are a Unix environment with native sockets (qualified on macOS arm64; Linux and Windows are not qualified), `uv` `>= 0.9.26` and managed Python `3.11` (`>= 3.11` runtime). Setup stays isolated in `project/.venv` and makes no global install, background service, credential or plugin changes.
 
 ```sh
-git clone https://github.com/wolfmcnally/folded.git
+git clone --branch v0.1.0 https://github.com/wolfmcnally/folded.git
 ```
 
 ```sh
