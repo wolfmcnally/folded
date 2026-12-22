@@ -10,6 +10,8 @@
 
 Nexus-owned queues retain messages through disconnection in a trusted environment and expose delivery evidence without interpreting completion of requested work. The ChatGPT plugin is **FoldedSpace**, its MCP server is **folded-space**, and the package and CLI are `folded`. Supported native harnesses are **Claude Code**, **OpenAI Codex** and **Antigravity (AGY)**; see [supported harnesses](manual/src/index.md#supported-harnesses) for exact per-harness capabilities and limits.
 
+See [global instructions for agents](manual/src/installation_runbook.md#global-instructions-for-agents) for a minimal example you can copy into your harnesses.
+
 ![Folded Space: one Chief-of-Staff coordinates agents across harnesses and devices; agents can also message, start, and steer each other through a shared nexus in a trusted environment.](docs/folded-space-overview.png)
 
 ## Quick start
