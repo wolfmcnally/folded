@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Derived from agentic-coding-starter — Copyright (c) 2026 Wolf McNally
+# Licensed under the MIT License; see lib/agentic_starter/LICENSE and THIRD_PARTY_NOTICES.md.
+# Canonical repository test entry point.
+
+set -euo pipefail
+
+entrypoint_path="${BASH_SOURCE[0]}"
+while [[ -L "$entrypoint_path" ]]; do
+  entrypoint_dir="$(cd "$(dirname "$entrypoint_path")" && pwd)"
+  entrypoint_path="$(readlink "$entrypoint_path")"
+  [[ "$entrypoint_path" == /* ]] || entrypoint_path="$entrypoint_dir/$entrypoint_path"
+done
+repo_root="$(cd "$(dirname "$entrypoint_path")/.." && pwd)"
+project_root="$repo_root/project"
+
+usage() {
+  cat <<'EOF'
+Usage: ./bin/test [pytest arguments...]
+
+Run the full product test suite under project/tests by default. Additional
+arguments are forwarded to pytest; paths are interpreted relative to the
+repository root.
+EOF
+}
+
+if [[ $# -eq 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
+  usage
+  exit 0
+fi
+
+toolchain_helper="$repo_root/bin/_python-toolchain"
+if [[ ! -r "$toolchain_helper" ]]; then
+  echo "TEST ERROR missing required file: bin/_python-toolchain" >&2
+  exit 1
+fi
+source "$toolchain_helper"
+python_toolchain_init TEST
+
+cd "$repo_root"
+python_toolchain_probe
+
+if [[ $# -eq 0 ]]; then
+  exec uv run --project "$project_root" --locked "${python_toolchain_uv_args[@]}" \
+    python "$repo_root/lib/agentic_starter/test_runner.py" -m pytest -q project/tests
+fi
+
+exec uv run --project "$project_root" --locked "${python_toolchain_uv_args[@]}" \
+  python "$repo_root/lib/agentic_starter/test_runner.py" -m pytest "$@"

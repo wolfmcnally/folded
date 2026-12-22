@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "foldedspace",
+  "version": "0.1.0",
+  "description": "Trusted message delivery between native coding-agent threads and coordinator inboxes.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "FoldedSpace"
+      }
+    }
+  }
+}

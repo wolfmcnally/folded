@@ -1,0 +1,152 @@
+# Installation and Operations
+
+Use this guide to qualify a source checkout, run an isolated machine server, configure the optional [Harness](https://github.com/wolfmcnally/harness) adapter profile for native workers, and verify safe operations. A proposed command is not an executed step, and a successful synthetic test does not establish live vendor interoperability.
+
+Product, Python package and CLI are `folded`. The ChatGPT plugin is `FoldedSpace`; its MCP server is `folded-space`, without a nexus-name suffix.
+
+## Prerequisites and supported environments
+
+`folded` `0.1.0` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
+
+| Requirement | Details |
+|---|---|
+| Operating system | Unix environment with native Unix sockets. Qualified on macOS arm64; Linux and Windows are not qualified. |
+| Python and `uv` | `uv` `>= 0.9.26` and managed Python `3.11` (`project/.python-version`; runtime requires Python `>= 3.11`). |
+| Optional manual build tools | `mdbook` `0.4.50` and `mdbook-admonish` `1.19.0` (provisioned locally with `./bin/docs setup` using Rust `1.91.1`, or already present on `PATH`). |
+| Optional native worker adapter | Separate local checkout of [Harness](https://github.com/wolfmcnally/harness) `0.1.0` (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex` and/or `agy`). Not needed for the disposable walkthroughs. |
+
+## Source checkout setup and offline verification
+
+Clone the repository, provision the isolated virtual environment in `project/.venv`, and verify the CLI and disposable loopback walkthrough:
+
+```sh
+git clone https://github.com/wolfmcnally/folded.git
+```
+
+```sh
+cd folded
+```
+
+```sh
+./bin/setup
+```
+
+```sh
+./bin/python -m folded.cli --help
+```
+
+```sh
+./bin/python project/examples/coordinator_demo.py
+```
+
+Expect `SETUP PASS` from `./bin/setup` and JSON output with `server_stopped: true` and `temporary_state_removed: true` from `coordinator_demo.py`. Setup touches only `project/.venv`; it makes no global package install, background service, credential or plugin change.
+
+To exercise offline wheel packaging, restart recovery and synthetic diagnostics, run:
+
+```sh
+./bin/python project/examples/diagnostics_demo.py
+```
+
+```sh
+./bin/test project/tests/test_process.py
+```
+
+```sh
+./bin/check all
+```
+
+`./bin/check all` runs Ruff lint and format checks, the full `project/tests` suite, shell syntax checks over `bin/`, and manual build/link validation via `./bin/docs check`.
+
+## Optional Harness setup for real native workers
+
+Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`) requires a separate local [Harness](https://github.com/wolfmcnally/harness) `0.1.0` checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
+
+1. Clone and provision Harness in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts):
+
+```sh
+git clone https://github.com/wolfmcnally/harness.git
+```
+
+```sh
+cd harness
+```
+
+```sh
+./bin/setup
+```
+
+2. Run Harness's offline smoke and artifact-hash check from the Harness checkout root:
+
+```sh
+"$PWD/project/.venv/bin/python" -E -s "$PWD/project/harness" capabilities
+```
+
+Record the reported `python` path and `artifacts_sha256` map, and compute `python_sha256` with `shasum -a 256 "$PWD/project/.venv/bin/python"`.
+
+3. Create `MACHINE_STATE/harness.json` in your initialized Folded machine directory. Folded does not invoke the standalone `harness` CLI launcher; instead it spawns `<python> -I <folded>/harness_call.py <root>` and calls `harness_library.execute` directly over bounded stdin/stdout JSON. Every path in `harness.json` must be absolute and hash-verified:
+
+- `protocol`: `"harness.v1"`
+- `python` and `python_sha256`: absolute path and SHA-256 of `<harness-checkout>/project/.venv/bin/python`
+- `root`: absolute path to `<harness-checkout>/project`
+- `entrypoint`: absolute path to `<harness-checkout>/project/harness` (still required and hashed in `sha256` even though Folded never executes it directly)
+- `sha256`: map of relative paths under `root` to SHA-256 digests, including `harness`, `requirements.txt`, the twelve core modules (`harness_library.py`, `harness_runtime.py`, `harness_api.py`, `harness_core.py`, `harness_worker.py`, `harness_storage.py`, `harness_providers.py`, `harness_controls.py`, `harness_maintenance.py`, `harness_proxy.py`, `harness_lock.py`), and the three `agy` modules (`harness_agy.py`, `harness_agy_acp.py`, `harness_agy_store.py`) whenever `agy` operations are enabled
+- `qualified_operations`: per-vendor lists of operations you have actually qualified on that host (for example `observe`, `deliver`, `reconcile`, `trace`, `snapshot`, `sessions`, `activity`, `inventory`, `release_check`, `quiescence`, `maintenance_plan`, `worker_name`, `worker_trust`, `daemon_ensure`, `create`, `stop`, `cancel`)
+- `qualified_features`: per-vendor lists of qualified features (such as `shared_revival`, `keyset_sessions`, `trust_apply`, `attach_snapshot`, `transcript_reads`)
+
+No credentials belong in `harness.json`. Verify the profile and read the pinned Harness API guide (which reads `<root>/API.md` and reports its digest) with:
+
+```sh
+./bin/python -m folded.cli guide harness --state /path/to/machine-state
+```
+
+Requalify and update `harness.json` whenever you update Harness or its virtual environment.
+
+## Isolated machine server and HTTPS transport
+
+Initialize each machine with its own fresh, previously absent state directory and run one foreground server per machine:
+
+```sh
+./bin/python -m folded.cli init --state /path/to/machine-state
+```
+
+```sh
+./bin/python -m folded.cli serve --state /path/to/machine-state
+```
+
+The default loopback origin is `http://127.0.0.1:47437` exposing `/rpc`, `/health` and `/mcp`. Only one process may own a state directory; a second server refuses ownership. Never clone or copy an initialized machine state directory onto another machine, because that duplicates `MachineID`.
+
+For multi-machine or remote HTTPS access, serve either directly with `--cert`, `--key` and `--advertise https://host.example:port` or behind an owner-managed local TLS reverse proxy bound to loopback while passing the matching reachable HTTPS `--advertise` origin. Remote client URLs require HTTPS with standard certificate and hostname verification.
+
+Folded uses a trusted-system model with no application-level caller authentication, bearer token or per-caller authorization. Any caller who can reach `/rpc` or `/mcp` can invoke messaging and worker-lifecycle tools. Restrict network reachability to your intended trusted environment before exposing a non-loopback endpoint.
+
+## Optional MCP client registration and FoldedSpace plugin export
+
+To register a running Folded server with local native MCP clients, use each client's official command against your configured endpoint URL:
+
+```sh
+claude mcp add --scope user --transport http folded-space https://your-server.example/mcp
+```
+
+```sh
+codex mcp add folded-space --url https://your-server.example/mcp
+```
+
+Existing native sessions may cache their previous MCP tool list until restarted.
+
+To export a fresh portable ChatGPT plugin bundle (containing `plugin.json`, `mcp.json` and `README.md`) into a new directory without installing or deploying it:
+
+```sh
+./bin/python -m folded.cli plugin --output /tmp/FoldedSpace --url https://your-server.example
+```
+
+Export refuses an existing directory without modifying its files. Verify that the exported `mcp.json` URL and `README.md` access notes match your actual reachable HTTPS endpoint before connecting it in ChatGPT.
+
+## Native interoperability checks and safe restarts
+
+Before relying on live native workers, verify each vendor on isolated disposable sessions with ordinary native permissions:
+
+- **Claude Code:** confirm `claude --bg` launch, transcript `user-input` reconciliation and stopped-job revival through `shared_revival` (live interactive terminals remain intentionally unavailable).
+- **OpenAI Codex:** confirm app-server discovery (`daemon_ensure` for the canonical default managed socket), cold-thread resumption, native approval handling through the official client (Folded never answers approvals automatically) and optional `attach_snapshot` only if separately qualified.
+- **Antigravity (AGY):** confirm `create` with `trust_apply` in session-local `auto` mode, transcript receipt reconciliation (`agy-user-request-v1`), `session cancel` and `worker stop` cleanup verification.
+
+During restarts or upgrades, stop the server cleanly with `SIGTERM` (never `SIGKILL` during ordinary maintenance) so open connections drain and durable state settles. Inspect `status MESSAGE_ID` and `worker list` before taking follow-up actions; never blindly resend an `uncertain` delivery or repeat an ambiguous `worker start`.

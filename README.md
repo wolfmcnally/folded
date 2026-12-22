@@ -1,0 +1,54 @@
+# folded (Preview)
+
+> **Preview:** folded is in early preview (`0.1.0`, source-available Git checkout; there is no public package registry or binary installer channel yet). Features, commands and tool schemas may change without notice, and no guarantees are made. Feedback is welcome via [GitHub Issues](https://github.com/wolfmcnally/folded/issues).
+
+Folded Space lets people and AI workers send messages and hand off work on the same machine or across machines. You address the worker directly, not its terminal window, and can follow up with the same worker or check whether a message reached it.
+
+Folded Space is **source available** under its [product license](LICENSE). See [Licensing](#licensing) for the free, annual, and contact tiers. [Agentic Coding Starter](https://github.com/wolfmcnally/agentic-coding-starter) is a separate, MIT-licensed project; the Starter-derived files listed in [Third-Party Notices](THIRD_PARTY_NOTICES.md) remain MIT-licensed.
+
+Nexus-owned queues retain messages through disconnection in a trusted environment and expose delivery evidence without interpreting completion of requested work. The ChatGPT plugin is **FoldedSpace**, its MCP server is **folded-space**, and the package and CLI are **folded**. Supported native harnesses are **Claude Code**, **OpenAI Codex** and **Antigravity (AGY)**; see [supported harnesses](manual/src/index.md#supported-harnesses) for exact per-harness capabilities and limits.
+
+## Quick start
+
+folded `0.1.0` is distributed as a Git source checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no PyPI or binary installer channel yet). Prerequisites are a Unix environment with native sockets (qualified on macOS arm64; Linux and Windows are not qualified), `uv` `>= 0.9.26` and managed Python `3.11` (`>= 3.11` runtime). Setup stays isolated in `project/.venv` and makes no global install, background service, credential or plugin changes.
+
+```sh
+git clone https://github.com/wolfmcnally/folded.git
+```
+
+```sh
+cd folded
+```
+
+```sh
+uv --version
+```
+
+```sh
+./bin/setup
+```
+
+```sh
+./bin/python -m folded.cli --help
+```
+
+```sh
+./bin/python project/examples/coordinator_demo.py
+```
+
+Expect `SETUP PASS` from `./bin/setup` and a JSON summary with `server_stopped: true` and `temporary_state_removed: true` from the offline-safe disposable same-machine smoke check. That walkthrough tests local coordinator messaging in temporary state only and is separate from running or messaging a real native worker, which requires a separate local checkout of [Harness](https://github.com/wolfmcnally/harness) `0.1.0` (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) and a qualified `harness.v1` profile (`harness.json`). For CLI/MCP/RPC rules and refusal meanings run `./bin/python -m folded.cli guide`; for full setup, Harness pinning, native qualification and troubleshooting see [quick start and installation](manual/src/index.md#quick-start-and-installation), the [manual](manual/src/index.md), the [installation and operations guide](manual/src/installation_runbook.md) and [project/](project/README.md).
+
+Run `./bin/test` for the product test suite or `./bin/check all` for lint, formatting, tests, shell-syntax and manual validation. Try the [disposable coordinator walkthrough](manual/src/index.md#try-a-disposable-coordinator-walkthrough) for generated commands, delivery observations and cleanup.
+
+## Licensing
+
+First-party product code and documentation in this repository are licensed under the source-available license in [LICENSE](LICENSE) (`Copyright (c) 2026 Wolf McNally`):
+
+- **1–9 authorized users:** free for internal commercial and non-commercial use and modification.
+- **10–100 authorized users:** USD $500/year commercial license; Folded includes Harness with no second fee.
+- **101+ authorized users:** contact [wolf@lockedlab.com](mailto:wolf@lockedlab.com) for terms.
+- **How users are counted:** the greatest number of distinct people authorized at one time to operate the software for your organization's rollout (not concurrent logins), counted once across both Folded and Harness, including contractors with operating access. Bots/agents are not counted separately, and people who merely receive outputs are not counted (for example, a 6-person authorized rollout inside a 200-person company qualifies for free use).
+- **Billing and privacy:** honor system via self-reporting and manual invoicing through [wolf@lockedlab.com](mailto:wolf@lockedlab.com); no license server, usage telemetry or license data collection.
+- **Internal use vs. redistribution:** internal use and modification within your tier are permitted; redistributing the software or offering it as a hosted/managed service to third parties requires a separate written agreement. GitHub platform permissions (viewing, cloning, forking) are unaffected.
+
+Starter-derived tooling and support files listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (MIT License), along with third-party dependencies, bundled assets and pinned reference excerpts, remain under their own upstream licenses and notices outside these product-only terms.

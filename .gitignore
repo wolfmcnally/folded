@@ -1,0 +1,13 @@
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local build and documentation preview scratch
+.kickoff/
+
+# Python test and bytecode cache
+__pycache__/
+.pytest_cache/
