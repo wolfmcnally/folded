@@ -32,6 +32,7 @@ from folded.model import (
     utc_now,
 )
 from folded.vendor import (
+    AGY_DELIVER_TIMEOUT,
     CLEANUP_MARGIN,
     MAX_PROMPT,
     WORKER_NAME_SOURCES,
@@ -44,8 +45,9 @@ from folded.vendor import (
 )
 
 NATIVE_BUDGET = 10.0
-# Harness can spend up to 15 s awaiting native AGY resume before it sends any input.
-AGY_DELIVERY_BUDGET = 25.0
+# AGY gets the full Harness delivery budget even after the ordinary lock wait, with room
+# for reading the prompt limit and for the consumer to collect the subprocess reply.
+AGY_DELIVERY_BUDGET = NATIVE_BUDGET + AGY_DELIVER_TIMEOUT + CLEANUP_MARGIN
 # Existing reservation for the native delivery header and request encoding.
 MESSAGE_ARRAY_BYTES = MAX_PROMPT - 8192
 # Each worker_trust call (a dry run, then at most one apply) keeps the whole creation inside

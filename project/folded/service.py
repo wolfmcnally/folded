@@ -7,6 +7,7 @@ import logging
 import sqlite3
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from importlib.resources import files
@@ -51,6 +52,7 @@ from folded.model import (
     retention_cutoff,
 )
 from folded.native import (
+    AGY_DELIVERY_BUDGET,
     MESSAGE_ARRAY_BYTES,
     NATIVE_BUDGET,
     POSTURE_FIELDS,
@@ -317,11 +319,15 @@ def folded_guide() -> str:
 # the lifespan drain of the in-progress dispatcher and event ticks runs after it.
 SHUTDOWN_GRACE = 3
 # Cap on waiting for already-admitted operations after the first exit signal, with listeners still
-# open so each replies over its own connection. Under launchd's 60 s ExitTimeOut ceiling it leaves
-# about 17 s for the grace, the remaining dispatcher unit and one event callback, which are not
-# bounded here: anything longer is cut by launchd's kill and recovered at the next startup. An
-# admitted operation still running past the cap is logged and dies at exit.
+# open so each replies over its own connection. Lifespan then waits for the dispatcher and
+# event callback without releasing machine custody. A service manager may stop the process
+# before a long operation drains, in which case restart follows the existing lost-reply rules.
 ADMITTED_DRAIN = 40
+# A long AGY resume may occupy its session's delivery lane without stalling the dispatcher.
+# Work beyond these lanes stays pending in the existing inbox, without an executor reservation.
+AGY_DELIVERY_SLOTS = 4
+# Whether to back off pending mail and the exact attempt to revisit for a fresh receipt.
+DeliveryProgress = tuple[bool, str | None]
 # Operations that still answer while stopping: each reads only local stores, with no durable
 # write, Harness process, native call or node RPC. Every other operation refuses with
 # service-stopping at the entry gate, before any side effect. Nothing else raises that reason, so a
@@ -417,6 +423,10 @@ class Service:
         self._reconcile_cursor: tuple | None = None
         self._fresh: dict[tuple, float] = {}
         self._fresh_leads = False
+        self._agy_executor = ThreadPoolExecutor(
+            max_workers=AGY_DELIVERY_SLOTS, thread_name_prefix="folded-agy"
+        )
+        self._agy_deliveries: dict[Thread, tuple[str, Future[DeliveryProgress | None]]] = {}
         self._clock = time.monotonic
         self._wall_clock = lambda: datetime.now(UTC)
         self._retention_next: dict[str, float] = {}
@@ -539,12 +549,15 @@ class Service:
                     address=thread.as_dict(),
                     nexus_id=nexus_id,
                 )
+        reply_timeout = 30
+        if operation == "native.deliver" and thread.harness == "agy":
+            reply_timeout = LOOKUP_WAIT + AGY_DELIVERY_BUDGET + CLEANUP_MARGIN
         return rpc(
             self.machine.node(nexus_id, thread.machine_id),
             operation,
             args,
             nexus_id,
-            timeout=max(0.001, deadline - time.monotonic()) if deadline else 30,
+            timeout=max(0.001, deadline - time.monotonic()) if deadline else reply_timeout,
         )
 
     @staticmethod
@@ -1836,6 +1849,11 @@ class Service:
         if operation == "native.probe":
             _require(args, "route")
             return self.native.probe(thread, args["route"]).as_dict()
+        delivery_checks_deadline = None
+        if operation == "native.deliver" and thread.harness == "agy":
+            # All existing identity and reservation reads share the window reserved for
+            # them by the origin so they cannot consume the Harness delivery budget.
+            delivery_checks_deadline = time.monotonic() + LOOKUP_WAIT
         diagnostic_deadline = None
         if operation in {"native.observe", "native.trace", "native.snapshot"}:
             timeout = args.get("timeout_seconds", NATIVE_BUDGET)
@@ -1867,7 +1885,10 @@ class Service:
             control_end = time.monotonic() + control_deadline(timeout)
             diagnostic_deadline = time.monotonic() + LOOKUP_WAIT
         endpoint = self._host_call(
-            nexus_id, "lookup", {"value": thread.as_dict()}, deadline=diagnostic_deadline
+            nexus_id,
+            "lookup",
+            {"value": thread.as_dict()},
+            deadline=diagnostic_deadline or delivery_checks_deadline,
         )
         if endpoint["address"] != thread.as_dict():
             raise DeliveryError("integrity-conflict", "Native route changed endpoint identity")
@@ -1924,7 +1945,10 @@ class Service:
         for message in messages:
             envelope = Envelope.from_dict(message["envelope"])
             status = self._host_call(
-                nexus_id, "status", {"message_id": message["message_id"], "for_delivery": True}
+                nexus_id,
+                "status",
+                {"message_id": message["message_id"], "for_delivery": True},
+                deadline=delivery_checks_deadline,
             )
             if (
                 envelope.id != message["message_id"]
@@ -1950,6 +1974,10 @@ class Service:
                 return fenced.as_dict()
             if not copy["transmitting"]:
                 raise DeliveryError("invalid-state", "Host has not admitted transmission")
+        if delivery_checks_deadline is not None and time.monotonic() >= delivery_checks_deadline:
+            raise DeliveryError(
+                "unavailable", "Native delivery custody reads exceeded their budget"
+            )
         return self.native.deliver(
             nexus_id, thread, endpoint["route"], args["attempt"], messages
         ).as_dict()
@@ -2578,9 +2606,10 @@ class Service:
         self._machine_retention_next = self._clock() + RETENTION_INTERVAL
 
     def tick(self) -> None:
-        """Deliver every participant's pending mail first, then reconcile within the budget."""
+        """Admit pending mail first, then reconcile within the budget."""
         if self.stopping.is_set():
             return
+        self._complete_agy_deliveries()
         self._run_machine_sweep()
         work: list[tuple[tuple, Any, Thread]] = []
         for nexus in self.machine.nexuses():
@@ -2597,7 +2626,7 @@ class Service:
                     continue
                 thread = Thread(**endpoint["address"])
                 if endpoint["managed"]:
-                    self._deliver_pending(store, endpoint, thread)
+                    self._dispatch_pending(store, endpoint, thread)
                 work.append(((store.nexus_id, canonical_address(thread)), store, thread))
         if not self.stopping.is_set():
             self._reconcile_due(work)
@@ -2640,6 +2669,9 @@ class Service:
             if key in tried or not self._due(key):
                 continue
             store, thread = targets[key]
+            if thread in self._agy_deliveries:
+                # Older uncertain receipts stay eligible after this session's live attempt drains.
+                continue
             attempt = key[2]
             copies = [r for r in store.unresolved(thread) if r["attempt"] == attempt]
             if not copies:
@@ -2670,10 +2702,52 @@ class Service:
                     "Native reconciliation remains unavailable for %s", canonical_address(thread)
                 )
 
-    def _deliver_pending(self, store: Any, endpoint: dict, thread: Thread) -> None:
+    def _dispatch_pending(self, store: Any, endpoint: dict, thread: Thread) -> None:
+        agy = thread.harness == "agy"
+        if agy and (
+            thread in self._agy_deliveries or len(self._agy_deliveries) >= AGY_DELIVERY_SLOTS
+        ):
+            return
         pending_key = (store.nexus_id, canonical_address(thread))
         if not store.inbox(thread, limit=1) or not self._due(pending_key):
             return
+        if agy:
+            future = self._agy_executor.submit(self._deliver_pending, store, endpoint, thread)
+            self._agy_deliveries[thread] = (store.nexus_id, future)
+        else:
+            result = self._deliver_pending(store, endpoint, thread)
+            self._delivery_progress(store.nexus_id, thread, result)
+
+    def _complete_agy_deliveries(self, *, drain: bool = False) -> None:
+        for thread, (nexus_id, future) in list(self._agy_deliveries.items()):
+            if not drain and not future.done():
+                continue
+            del self._agy_deliveries[thread]
+            try:
+                self._delivery_progress(nexus_id, thread, future.result())
+            except Exception:
+                if not drain:
+                    raise
+                logger.exception("AGY delivery ended with unresolved durable evidence")
+
+    def _delivery_progress(
+        self, nexus_id: str, thread: Thread, result: DeliveryProgress | None
+    ) -> None:
+        # Only the dispatcher updates the retry and reconciliation schedules.
+        if result is None:
+            return
+        deferred, uncertain_attempt = result
+        pending_key = (nexus_id, canonical_address(thread))
+        if deferred:
+            self._backoff(pending_key)
+        else:
+            self._waiting.pop(pending_key, None)
+        if uncertain_attempt is not None:
+            self._fresh[(*pending_key, uncertain_attempt)] = self._clock() + FRESH_RECEIPT_DELAY
+
+    def _deliver_pending(
+        self, store: Any, endpoint: dict, thread: Thread
+    ) -> DeliveryProgress | None:
         route = endpoint["route"]
         if self.stopping.is_set():
             return
@@ -2692,8 +2766,7 @@ class Service:
             readiness = NativeResult("pending", exc.detail).as_dict()
         if readiness["outcome"] not in {"ready", "nonexistent"}:
             store.note_pending(thread, readiness["detail"])
-            self._backoff(pending_key)
-            return
+            return True, None
         if self.stopping.is_set():
             return
         limit = self._prompt_limit(store.nexus_id, thread, time.monotonic() + 4)
@@ -2703,8 +2776,7 @@ class Service:
             thread, max_bytes=Native.message_budget(store.nexus_id, thread, limit)
         )
         if tranche is None:
-            self._backoff(pending_key)
-            return
+            return True, None
         attempt, messages = tranche["attempt"], tranche["messages"]
         transmitting = False
         try:
@@ -2736,13 +2808,10 @@ class Service:
                         else "Executor result unresolved: " + exc.detail,
                     ).as_dict()
             self._report(store, thread, attempt, messages, result)
-            if result["outcome"] == "pending":
-                self._backoff(pending_key)
-            else:
-                self._waiting.pop(pending_key, None)
-            if transmitting and result["outcome"] == "uncertain":
-                key = (store.nexus_id, canonical_address(thread), attempt)
-                self._fresh[key] = self._clock() + FRESH_RECEIPT_DELAY
+            uncertain_attempt = (
+                attempt if transmitting and result["outcome"] == "uncertain" else None
+            )
+            return result["outcome"] == "pending", uncertain_attempt
         except DeliveryError as exc:
             self._report(
                 store,
@@ -2751,7 +2820,12 @@ class Service:
                 messages,
                 NativeResult("uncertain" if transmitting else "pending", exc.detail).as_dict(),
             )
-            self._backoff(pending_key)
+            return True, None
+
+    def drain_deliveries(self) -> None:
+        """Finish the stopped dispatcher's owned deliveries before releasing machine custody."""
+        self._agy_executor.shutdown()
+        self._complete_agy_deliveries(drain=True)
 
     def recover(self) -> None:
         self.machine.migrate()
@@ -2759,7 +2833,14 @@ class Service:
             if nexus["path"]:
                 store = self.machine.store(nexus["id"])
                 store.migrate()
-                store.recover()
+                # Recover abandoned work while the existing AGY jobs keep their reservations.
+                store.recover(
+                    active_recipients=tuple(
+                        thread
+                        for thread, (nexus_id, _) in self._agy_deliveries.items()
+                        if nexus_id == nexus["id"]
+                    )
+                )
         if self.log_manager is not None:
             self.log_manager.prune()
 
@@ -2858,6 +2939,7 @@ def create_app(
                         service.stopping.set()
                         # Drain the native writer before releasing the machine lock.
                         await task
+                    await asyncio.to_thread(service.drain_deliveries)
                     if events_task:
                         await events_task
 

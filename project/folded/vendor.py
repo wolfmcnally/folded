@@ -21,6 +21,8 @@ PROTOCOL = "harness.v1"
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 262144
 MAX_PROMPT = 65536
+# The pinned Harness accepts this longer request budget only for AGY delivery.
+AGY_DELIVER_TIMEOUT = 370.0
 CONTROL_OPERATIONS = (
     "context_usage",
     "settings_read",
@@ -594,12 +596,13 @@ class HarnessClient:
         available = deadline - time.monotonic()
         if available < 1.1:
             raise HarnessFailure("harness-deadline")
+        limit = AGY_DELIVER_TIMEOUT if operation == "deliver" and target["vendor"] == "agy" else 25
         request = {
             "protocol": PROTOCOL,
             "operation": operation,
             "target": target,
             "correlation": correlation,
-            "timeout_seconds": min(25, available - 1),
+            "timeout_seconds": min(limit, available - 1),
             **options,
         }
         prompt = options.get("prompt")

@@ -6,8 +6,10 @@ Replies reproduce the producer's own shapes: Harness 67a7677 (agy runtime identi
 successor eaa6530) native-current-v2 creation, deliver, reconcile and stop envelopes, and
 harness_agy.py trust, whose apply keeps data.plan beside data.trust."""
 
+import asyncio
 import hashlib
 import json
+import threading
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -15,9 +17,11 @@ from uuid import uuid4
 
 import pytest
 
+from folded.client import Client
 from folded.machine import Machine
+from folded.mcp import create_mcp
 from folded.model import Coordinator, DeliveryError, Thread
-from folded.native import Native, NotStarted, TrustUncertain, trust_correlation
+from folded.native import Native, NativeResult, NotStarted, TrustUncertain, trust_correlation
 from folded.service import Service
 from folded.vendor import HarnessFailure
 
@@ -538,9 +542,166 @@ def test_agy_delivery_leaves_room_for_native_resume_with_the_same_lock_wait(host
 
     assert result.outcome == "uncertain"
     assert host.operations() == ["deliver"]
-    assert 15 < host.requests()[0]["timeout_seconds"] <= 24
+    assert host.requests()[0]["timeout_seconds"] == 370
     lock.acquire.assert_called_once()
     assert 0 < lock.acquire.call_args.kwargs["timeout"] <= 10
+
+
+@pytest.mark.parametrize("late_status", [False, True])
+def test_remote_agy_delivery_outlasts_resume_and_checks_the_exact_transmitted_copy(
+    host, monkeypatch, late_status
+):
+    source = Machine.create(host.tmp_path / "source")
+    source_url = "https://source.invalid"
+    destination_url = "https://destination.invalid"
+    nexus = source.host("delivery")["id"]
+    source.bind_node(nexus, host.machine.machine_id, destination_url)
+    host.machine.join(nexus, "delivery", source.machine_id, source_url)
+    source_service = Service(source)
+    destination_service = Service(host.machine, host.native)
+    store = source.store(nexus)
+    worker = thread(host)
+    sender = Coordinator(str(uuid4()))
+    store.register(sender, "sender")
+    store.register(worker, "worker", {"cwd": host.cwd})
+    message = store.prepare(sender, worker, "One synthetic delivery")
+    store.accept(message)
+    attempt = store.reserve(worker)["attempt"]
+    messages = store.begin_transmission(attempt)
+    host.replies(
+        deliver={
+            **reply(dispatch="confirmed", reason="native-input-observed"),
+            "evidence": [RECEIPT],
+        }
+    )
+    transport = []
+    clock, delay = time.monotonic, [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock() + delay[0])
+
+    def forward(url, operation, arguments, nexus_id, *, timeout):
+        transport.append((operation, timeout))
+        destination = destination_service if url == destination_url else source_service
+        reply = destination.call(operation, arguments, nexus_id)
+        if late_status and operation == "status":
+            delay[0] = 5.1
+        return reply
+
+    monkeypatch.setattr("folded.service.rpc", forward)
+    arguments = {"attempt": attempt, "messages": messages}
+    if late_status:
+        with pytest.raises(DeliveryError, match="custody reads exceeded"):
+            source_service._node(nexus, worker, "native.deliver", arguments)
+        assert host.operations() == []
+    else:
+        result = source_service._node(nexus, worker, "native.deliver", arguments)
+        assert result["outcome"] == "delivered"
+        assert host.operations() == ["deliver"]
+        request = host.requests()[0]
+        assert request["timeout_seconds"] == 370
+        assert request["correlation"] == attempt
+        assert request["target"] == {"vendor": "agy", "session_id": worker.session_id}
+    assert transport[0] == ("native.deliver", 395)
+    assert [operation for operation, _ in transport[1:]] == ["lookup", "status"]
+    assert 0 < transport[2][1] <= transport[1][1] <= 5
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "remote"])
+def test_held_agy_resume_keeps_mcp_and_unrelated_delivery_responsive(host, monkeypatch, remote):
+    source = Machine.create(host.tmp_path / "source") if remote else host.machine
+    source_url = "https://source.invalid"
+    destination_url = "https://destination.invalid"
+    source.configure_url(source_url)
+    destination = Service(host.machine, host.native)
+    service = Service(source) if remote else destination
+    held = thread(host)
+    other = Thread(host.machine.machine_id, "agy", str(uuid4()))
+    sender = Coordinator(str(uuid4()))
+    nexus, second_nexus = (source.host(name)["id"] for name in ("first", "second"))
+    for selection in (nexus, second_nexus):
+        if remote:
+            source.bind_node(selection, host.machine.machine_id, destination_url)
+            host.machine.join(selection, "delivery", source.machine_id, source_url)
+        store = source.store(selection)
+        store.register(sender, "sender")
+        store.register(held, "held", {"cwd": host.cwd})
+        store.register(other, "other", {"cwd": host.cwd})
+    started, release = threading.Event(), threading.Event()
+    sends = []
+
+    def forward(url, operation, arguments, nexus_id, *, timeout=30):
+        assert url in {source_url, destination_url}
+        node = service if url == source_url else destination
+        return node.call(operation, arguments, nexus_id)
+
+    def send(target, route, payload, attempt, deadline):
+        sends.append(target)
+        if target == held:
+            started.set()
+            assert release.wait(5), "test must release its held synthetic delivery"
+            return NativeResult("uncertain", "synthetic possible input")
+        return NativeResult("delivered", "synthetic native receipt")
+
+    monkeypatch.setattr("folded.client.rpc", forward)
+    monkeypatch.setattr("folded.service.rpc", forward)
+    monkeypatch.setattr(host.native, "probe", lambda *_: NativeResult("ready", "synthetic"))
+    monkeypatch.setattr(host.native.vendor, "prompt_limit", lambda _: 65536)
+    monkeypatch.setattr(host.native, "_send_harness", send)
+    mcp = create_mcp(Client(source))
+
+    async def submit(selection, target):
+        envelope = source.store(selection).prepare(sender, target, "Synthetic delivery")
+        reply = await asyncio.wait_for(
+            mcp.call_tool(
+                "submit_message", {"nexus_id": selection, "envelope": envelope.as_dict()}
+            ),
+            timeout=2,
+        )
+        assert not reply.is_error, reply.structured_content
+        assert reply.structured_content["deliveries"][0]["state"] == "pending"
+        return envelope.id
+
+    async def status(selection, message_id):
+        reply = await asyncio.wait_for(
+            mcp.call_tool("delivery_status", {"nexus_id": selection, "message_id": message_id}),
+            timeout=2,
+        )
+        assert not reply.is_error, reply.structured_content
+        return reply.structured_content["deliveries"][0]
+
+    async def check():
+        original = await submit(nexus, held)
+        tick = asyncio.create_task(asyncio.to_thread(service.tick))
+        try:
+            assert await asyncio.to_thread(started.wait, 2), (
+                "delivery did not reach its native lane"
+            )
+            await asyncio.wait_for(asyncio.shield(tick), timeout=2)
+            assert (await status(nexus, original))["state"] == "in_flight"
+            competing = await submit(second_nexus, held)
+            independent = await submit(nexus, other)
+            # An unrelated aborted reservation must be recoverable while the live lane stays owned.
+            assert source.store(nexus).reserve(other) is not None
+            await asyncio.wait_for(asyncio.to_thread(service.recover), timeout=2)
+            assert (await status(nexus, original))["state"] == "in_flight"
+            assert (await status(nexus, independent))["state"] == "pending"
+            await asyncio.wait_for(asyncio.to_thread(service.tick), timeout=2)
+            for _ in range(30):
+                if (await status(nexus, independent))["state"] == "delivered":
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                pytest.fail("another AGY session could not deliver while the first was held")
+            copy = await status(second_nexus, competing)
+            assert (copy["state"], copy["attempt"]) == ("pending", None)
+            assert (await status(nexus, original))["state"] == "in_flight"
+            assert sends == [held, other]
+        finally:
+            release.set()
+            await tick
+            await asyncio.to_thread(service.drain_deliveries)
+        assert (await status(nexus, original))["state"] == "uncertain"
+
+    asyncio.run(check())
 
 
 def test_a_delivery_is_uncertain_until_reconcile_finds_the_native_receipt(host):

@@ -61,7 +61,7 @@ To exercise offline wheel packaging, restart recovery and synthetic diagnostics,
 
 Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`) requires a separate local [Harness `v0.1.4`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.4) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
 
-1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.1.4` to commit `5ffd43a994d9dfd154e41675d1ebe82c4244b3d8`.
+1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.1.4` to commit `1cdf7534eeefcdfbc0a1e587a1778896d8b1a91e`.
 
 ```sh
 git clone --branch v0.1.4 https://github.com/wolfmcnally/harness.git
@@ -74,7 +74,7 @@ cd harness
 Verify the release commit before installing. A mismatch must stop setup:
 
 ```sh
-test "$(git rev-parse HEAD)" = "5ffd43a994d9dfd154e41675d1ebe82c4244b3d8" && ./bin/setup
+test "$(git rev-parse HEAD)" = "1cdf7534eeefcdfbc0a1e587a1778896d8b1a91e" && ./bin/setup
 ```
 
 2. Run Harness's offline smoke and artifact-hash check from the Harness checkout root:
@@ -139,6 +139,10 @@ Initialize each machine with its own fresh, previously absent state directory an
 The default loopback origin is `http://127.0.0.1:47437` exposing `/rpc`, `/health` and `/mcp`. Only one process may own a state directory; a second server refuses ownership. Never clone or copy an initialized machine state directory onto another machine, because that duplicates `MachineID`.
 
 For multi-machine or remote HTTPS access, serve either directly with `--cert`, `--key` and `--advertise https://host.example:port` or behind an owner-managed local TLS reverse proxy bound to loopback while passing the matching reachable HTTPS `--advertise` origin. Remote client URLs require HTTPS with standard certificate and hostname verification.
+
+An Antigravity delivery can wait up to 395 seconds for a remote machine's response. Let the reverse proxy's request and response timeouts outlast that window. The destination uses a shared five-second window to verify the exact recipient and accepted copies, then up to 385 seconds for delivery, including its ordinary ten-second lock wait and a Harness request of up to 370 seconds. Harness can wait up to 300 seconds for the native resume reply before input. These are operation budgets. A timeout supplies no upper bound on how long Antigravity might take, and a lost reply still requires reconciliation. Drain in-flight deliveries before a planned service stop.
+
+Message submission and status calls remain separate from native delivery. Each dispatcher can run up to four Antigravity deliveries in the background, with one active delivery per exact session across its hosted nexuses. Additional copies stay pending in their inboxes.
 
 Folded uses a trusted-system model with no application-level caller authentication, bearer token or per-caller authorization. Any caller who can reach `/rpc` or `/mcp` can invoke messaging and worker-lifecycle tools. Restrict network reachability to your intended trusted environment before exposing a non-loopback endpoint.
 

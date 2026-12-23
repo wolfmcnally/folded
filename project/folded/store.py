@@ -1444,12 +1444,15 @@ class Store:
                     self._observe(db, message_id, key, observation)
             return self._status(db, message_id)
 
-    def recover(self) -> list[dict[str, str]]:
+    def recover(self, *, active_recipients: tuple[Thread, ...] = ()) -> list[dict[str, str]]:
         recovered = []
+        active = {_key(thread) for thread in active_recipients}
         with self._db(write=True) as db:
             for row in list(
                 db.execute("SELECT * FROM deliveries WHERE state=?", (State.IN_FLIGHT,))
             ):
+                if row["recipient"] in active:
+                    continue
                 if row["transmitting"]:
                     state = State.UNCERTAIN
                     reason = (
