@@ -13,7 +13,7 @@ The product is Folded Space. The Python package and CLI are `folded`. The ChatGP
 | Operating system | Unix environment with native Unix sockets. Qualified on macOS arm64; Linux and Windows are not qualified. |
 | Python and `uv` | `uv` `>= 0.9.26` and managed Python `3.11` (`project/.python-version`; runtime requires Python `>= 3.11`). |
 | Optional manual build tools | `mdbook` `0.4.50` and `mdbook-admonish` `1.19.0` (provisioned locally with `./bin/docs setup` using Rust `1.91.1`, or already present on `PATH`). |
-| Optional native worker adapter | Separate local checkout of [Harness `v0.1.2`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.2) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex` and/or `agy`). Not needed for the disposable walkthroughs. |
+| Optional native worker adapter | Separate local checkout of [Harness `v0.1.3`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.3) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex` and/or `agy`). Not needed for the disposable walkthroughs. |
 
 ## Source checkout setup and offline verification
 
@@ -59,12 +59,12 @@ To exercise offline wheel packaging, restart recovery and synthetic diagnostics,
 
 ## Optional Harness setup for real native workers
 
-Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`) requires a separate local [Harness `v0.1.2`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.2) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
+Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`) requires a separate local [Harness `v0.1.3`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.3) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
 
-1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.1.2` to commit `7de3394e75603c9ff1847b6f2718c43857d82d52`.
+1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.1.3` to commit `b5fd9cda8df4b111fb852bb48ed405642a9a142a`.
 
 ```sh
-git clone --branch v0.1.2 https://github.com/wolfmcnally/harness.git
+git clone --branch v0.1.3 https://github.com/wolfmcnally/harness.git
 ```
 
 ```sh
@@ -74,7 +74,7 @@ cd harness
 Verify the release commit before installing. A mismatch must stop setup:
 
 ```sh
-test "$(git rev-parse HEAD)" = "7de3394e75603c9ff1847b6f2718c43857d82d52" && ./bin/setup
+test "$(git rev-parse HEAD)" = "b5fd9cda8df4b111fb852bb48ed405642a9a142a" && ./bin/setup
 ```
 
 2. Run Harness's offline smoke and artifact-hash check from the Harness checkout root:
