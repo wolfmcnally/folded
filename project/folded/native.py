@@ -1460,6 +1460,38 @@ class Native:
         finally:
             lock.release()
 
+    @staticmethod
+    def _resume_evidence(result: dict) -> dict:
+        lifecycle = result.get("data", {}).get("lifecycle")
+        resume = lifecycle.get("resume") if isinstance(lifecycle, dict) else None
+        return resume if isinstance(resume, dict) else {}
+
+    @classmethod
+    def _preinput_resume_generation(cls, initial: dict | None) -> str | None:
+        if not initial:
+            return None
+        result = initial.get("evidence", {}).get("harness", {})
+        if (
+            result.get("operation") != "deliver"
+            or result.get("status") != "uncertain"
+            or result.get("dispatch") != "not_started"
+            or result.get("reason") != "agy-startup-uncertain"
+            or result.get("partial") is not False
+            or result.get("truncated") is not False
+            or result.get("evidence") != []
+        ):
+            return None
+        resume = cls._resume_evidence(result)
+        generation = resume.get("generation")
+        if (
+            resume.get("attempted") is True
+            and resume.get("outcome") == "uncertain"
+            and isinstance(generation, str)
+            and re.fullmatch(r"[0-9a-f]{32}", generation)
+        ):
+            return generation
+        return None
+
     def reconcile(self, nexus_id: str, thread: Thread, route: dict, attempt: str) -> NativeResult:
         self._check(thread)
         row = self.machine.reconcile_attempt(nexus_id, thread.as_dict(), attempt)
@@ -1469,18 +1501,65 @@ class Native:
                 "Durable fence proves this executor never sent the attempt",
                 {"fenced": True},
             )
-        if row["result"] and row["result"]["outcome"] in {"delivered", "pending", "nonexistent"}:
-            return NativeResult(**row["result"])
+        deadline = time.monotonic() + NATIVE_BUDGET
+        if thread.harness == "agy" and (
+            row["result"] is None or self._preinput_resume_generation(row["result"]) is not None
+        ):
+            # Serialize the provenance check with the original send and other
+            # reconcilers so cleanup cannot overwrite a recorded contradiction.
+            lock = self._lock(thread)
+            if not lock.acquire(timeout=remaining(deadline)):
+                return NativeResult("uncertain", "session-busy")
+            try:
+                row = self.machine.attempt(nexus_id, thread.as_dict(), attempt)
+                return self._reconcile_saved(thread, route, attempt, row, deadline)
+            finally:
+                lock.release()
+        return self._reconcile_saved(thread, route, attempt, row, deadline)
+
+    def _reconcile_saved(self, thread, route, attempt, row, deadline):
+        initial = row["result"]
+        if initial and (
+            initial["outcome"] in {"delivered", "pending", "nonexistent", "not_delivered"}
+            or initial["evidence"].get("preinput_conflict") is True
+        ):
+            return NativeResult(**initial)
+        generation = self._preinput_resume_generation(initial) if thread.harness == "agy" else None
         try:
             response = self.vendor.call(
                 "reconcile",
                 self.vendor.target(thread, route),
                 attempt,
-                deadline=time.monotonic() + NATIVE_BUDGET,
+                deadline=deadline,
                 prompt=row["payload"],
             )
             result = self._transport_result(response, reconciliation=True)
-            if result.outcome == "delivered":
+            if generation is not None:
+                if result.outcome == "delivered":
+                    conflict = NativeResult(
+                        "uncertain",
+                        "Native input conflicts with the pre-input delivery receipt",
+                        {**result.evidence, "initial_result": initial, "preinput_conflict": True},
+                    )
+                    self.machine.finish_attempt(row["key"], conflict.as_dict())
+                    return conflict
+                resume = self._resume_evidence(response)
+                if (
+                    response["status"] == "ok"
+                    and response["reason"] == "agy-resume-cleanup-observed"
+                    and response["dispatch"] == "not_started"
+                    and response["cleanup"] == "ok"
+                    and not (response["partial"] or response["truncated"] or response["evidence"])
+                    and resume.get("generation") == generation
+                    and resume.get("attempted") is True
+                    and resume.get("outcome") == "failed"
+                ):
+                    result = NativeResult(
+                        "not_delivered",
+                        "Exact pre-input refusal and completed resume cleanup",
+                        result.evidence,
+                    )
+            if result.outcome in {"delivered", "not_delivered"}:
                 result = NativeResult(
                     result.outcome,
                     result.detail,

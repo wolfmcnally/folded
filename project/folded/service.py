@@ -2280,7 +2280,7 @@ class Service:
     @staticmethod
     def _report(store, thread: Thread, attempt: str, messages: list[dict], result: dict) -> None:
         outcome = result.get("outcome")
-        if outcome not in {"pending", "uncertain", "delivered", "nonexistent"}:
+        if outcome not in {"pending", "uncertain", "delivered", "nonexistent", "not_delivered"}:
             raise DeliveryError(
                 "invalid-state", "Executor returned an unsupported transport outcome"
             )
@@ -2306,6 +2306,7 @@ class Service:
                     "unmanaged",
                     "bounced",
                     "dead_letter",
+                    "not_delivered",
                 }:
                     raise
 

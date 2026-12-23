@@ -846,7 +846,7 @@ class Store:
     def report(
         self, message_id: str, recipient: Any, attempt: str, result: str, evidence: dict[str, Any]
     ) -> dict[str, Any]:
-        if result not in {"pending", "uncertain", "delivered", "nonexistent"}:
+        if result not in {"pending", "uncertain", "delivered", "nonexistent", "not_delivered"}:
             raise DeliveryError("invalid-state", "Unknown transport outcome")
         key = _key(address(recipient))
         if (
@@ -883,7 +883,10 @@ class Store:
                     "invalid-state", "That copy already has a terminal or deferred disposition"
                 )
             if row["state"] != State.DELIVERED:
-                if result in {"delivered", "uncertain"} and not row["transmitting"]:
+                if (
+                    result in {"delivered", "uncertain", "not_delivered"}
+                    and not row["transmitting"]
+                ):
                     raise DeliveryError(
                         "uncorrelated-evidence", "No transmission began for this attempt"
                     )
@@ -908,7 +911,7 @@ class Store:
                         state,
                         reason,
                         bounce_id,
-                        0 if state == State.PENDING else row["transmitting"],
+                        0 if state in {State.PENDING, State.NOT_DELIVERED} else row["transmitting"],
                         utc_now(),
                         message_id,
                         key,

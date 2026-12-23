@@ -61,6 +61,7 @@ class State(StrEnum):
     IN_FLIGHT = "in_flight"
     UNCERTAIN = "uncertain"
     DELIVERED = "delivered"
+    NOT_DELIVERED = "not_delivered"
     WITHDRAWN = "withdrawn"
     UNSUBSCRIBED = "unsubscribed"
     UNMANAGED = "unmanaged"

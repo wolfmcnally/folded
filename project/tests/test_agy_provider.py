@@ -9,11 +9,12 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from folded.machine import Machine
-from folded.model import DeliveryError, Thread
+from folded.model import Coordinator, DeliveryError, Thread
 from folded.native import Native, NotStarted, TrustUncertain, trust_correlation
 from folded.service import Service
 from folded.vendor import HarnessFailure
@@ -439,6 +440,81 @@ RECEIPT = {
     "fingerprint": "bee42bac265f5ca7f2440ebce92aa493da4a20c21ae061de0e21079ef316b391",
     "source": "vendor-transcript",
 }
+
+
+@pytest.mark.parametrize(
+    "proof", ["matching", "partial", "different", "legacy", "possible", "conflicting"]
+)
+def test_agy_startup_timeout_settles_only_with_exact_cleanup_proof(host, proof):
+    worker = thread(host)
+    route = {"cwd": host.cwd}
+    nexus = host.machine.host("startup-timeout")["id"]
+    store = host.machine.store(nexus)
+    sender = Coordinator(str(uuid4()))
+    store.register(sender, "sender")
+    store.register(worker, "worker", route)
+    message = store.prepare(sender, worker, "Synthetic held input")
+    store.accept(message)
+    attempt = store.reserve(worker)["attempt"]
+    messages = store.begin_transmission(attempt)
+    generation = "a" * 32
+    initial_resume = {"attempted": True, "outcome": "uncertain"}
+    if proof != "legacy":
+        initial_resume["generation"] = generation
+    reconciled_resume = {
+        "generation": "b" * 32 if proof == "different" else generation,
+        "outcome": "failed",
+        "attempted": True,
+    }
+    host.replies(
+        deliver=reply(
+            status="uncertain",
+            dispatch="possible" if proof == "possible" else "not_started",
+            reason="agy-startup-uncertain",
+            data={"lifecycle": {"resume": initial_resume}},
+        ),
+        reconcile={
+            **reply(
+                status="ok",
+                dispatch="confirmed" if proof == "conflicting" else "not_started",
+                reason="agy-resume-cleanup-observed",
+                cleanup="ok",
+                data={"lifecycle": {"resume": reconciled_resume}},
+            ),
+            "partial": proof == "partial",
+            "evidence": [RECEIPT] if proof == "conflicting" else [],
+        },
+    )
+    initial = host.native.deliver(nexus, worker, route, attempt, messages)
+    service = Service(host.machine, host.native)
+    service._report(store, worker, attempt, messages, initial.as_dict())
+    result = host.native.reconcile(nexus, worker, route, attempt)
+    service._report(store, worker, attempt, messages, result.as_dict())
+    copy = store.status(message.id)["deliveries"][0]
+    assert copy["attempt"] == attempt
+    assert copy["state"] == ("not_delivered" if proof == "matching" else "uncertain")
+    assert copy["transmitting"] is (proof != "matching")
+    assert copy["evidence"][0]["harness"]["reason"] == "agy-startup-uncertain"
+    assert host.operations() == ["deliver", "reconcile"]
+    assert store.reserve(worker) is None
+    if proof == "matching":
+        repeated = host.native.reconcile(nexus, worker, route, attempt)
+        service._report(store, worker, attempt, messages, repeated.as_dict())
+        assert store.status(message.id)["deliveries"][0] == copy
+        assert host.operations() == ["deliver", "reconcile"]
+    if proof == "conflicting":
+        host.replies(
+            reconcile=reply(
+                reason="agy-resume-cleanup-observed",
+                cleanup="ok",
+                data={"lifecycle": {"resume": reconciled_resume}},
+            )
+        )
+        restarted = Native(host.machine)
+        repeated = restarted.reconcile(nexus, worker, route, attempt)
+        service._report(store, worker, attempt, messages, repeated.as_dict())
+        assert store.status(message.id)["deliveries"][0] == copy
+        assert host.operations() == ["deliver", "reconcile"]
 
 
 def test_a_delivery_is_uncertain_until_reconcile_finds_the_native_receipt(host):

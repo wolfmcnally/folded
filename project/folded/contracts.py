@@ -243,7 +243,8 @@ class Delivery(Record):
     state: DeliveryState = Field(
         description="pending: retained, not yet delivered. in_flight: an attempt is under "
         "way. uncertain: an attempt may have reached the session. delivered: native "
-        "evidence or recipient acknowledgment. Delivered never means the work is done."
+        "evidence or recipient acknowledgment. not_delivered: the exact attempt ended "
+        "before native input and will not be queued again. Delivered never means the work is done."
     )
     reason: str
     attempt: str | None
