@@ -22,6 +22,7 @@ from websockets.sync.client import unix_connect
 from folded.launch import LaunchJournal, background_id, launch_output
 from folded.machine import Machine
 from folded.model import (
+    AGY_PREINPUT_RESUME_REASONS,
     DeliveryError,
     Thread,
     canonical,
@@ -345,7 +346,7 @@ class CodexConnection:
             self.request(
                 "initialize",
                 {
-                    "clientInfo": {"name": "folded", "version": "0.2.1"},
+                    "clientInfo": {"name": "folded", "version": "0.2.2"},
                     "capabilities": {"experimentalApi": True},
                 },
             )
@@ -1524,7 +1525,7 @@ class Native:
             result.get("operation") != "deliver"
             or result.get("status") != "uncertain"
             or result.get("dispatch") != "not_started"
-            or result.get("reason") != "agy-startup-uncertain"
+            or result.get("reason") not in AGY_PREINPUT_RESUME_REASONS
             or result.get("partial") is not False
             or result.get("truncated") is not False
             or result.get("evidence") != []

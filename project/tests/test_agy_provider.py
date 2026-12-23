@@ -447,7 +447,8 @@ RECEIPT = {
 @pytest.mark.parametrize(
     "proof", ["matching", "partial", "different", "legacy", "possible", "conflicting"]
 )
-def test_agy_startup_timeout_settles_only_with_exact_cleanup_proof(host, proof):
+@pytest.mark.parametrize("initial_reason", ["agy-startup-uncertain", "agy-native-deadline"])
+def test_agy_startup_timeout_settles_only_with_exact_cleanup_proof(host, proof, initial_reason):
     worker = thread(host)
     route = {"cwd": host.cwd}
     nexus = host.machine.host("startup-timeout")["id"]
@@ -472,7 +473,7 @@ def test_agy_startup_timeout_settles_only_with_exact_cleanup_proof(host, proof):
         deliver=reply(
             status="uncertain",
             dispatch="possible" if proof == "possible" else "not_started",
-            reason="agy-startup-uncertain",
+            reason=initial_reason,
             data={"lifecycle": {"resume": initial_resume, "diagnostic": "private fixture"}},
         ),
         reconcile={
@@ -496,7 +497,7 @@ def test_agy_startup_timeout_settles_only_with_exact_cleanup_proof(host, proof):
     assert copy["attempt"] == attempt
     assert copy["state"] == ("not_delivered" if proof == "matching" else "uncertain")
     assert copy["transmitting"] is (proof != "matching")
-    assert copy["evidence"][0]["harness"]["reason"] == "agy-startup-uncertain"
+    assert copy["evidence"][0]["harness"]["reason"] == initial_reason
     assert host.operations() == ["deliver", "reconcile"]
     assert store.reserve(worker) is None
     if proof == "matching":

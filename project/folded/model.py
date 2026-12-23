@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 HARNESSES = ("claude", "codex", "agy")
 UPDATABLE_HARNESSES = ("claude", "codex")
 COMPONENTS = ("cli", "daemon", "desktop")
+AGY_PREINPUT_RESUME_REASONS = frozenset({"agy-startup-uncertain", "agy-native-deadline"})
 
 REASONS = frozenset(
     {
@@ -401,10 +402,12 @@ def compact_harness_evidence(result: dict[str, Any]) -> dict[str, Any]:
             summary["data"] = {
                 "mechanical": {"operation_completed": mechanical.get("operation_completed")}
             }
-    expected_resume_outcome = {
-        "agy-startup-uncertain": "uncertain",
-        "agy-resume-cleanup-observed": "failed",
-    }.get(result.get("reason"))
+    reason = result.get("reason")
+    expected_resume_outcome = None
+    if reason in AGY_PREINPUT_RESUME_REASONS:
+        expected_resume_outcome = "uncertain"
+    elif reason == "agy-resume-cleanup-observed":
+        expected_resume_outcome = "failed"
     if (
         expected_resume_outcome is not None
         and result.get("dispatch") == "not_started"
