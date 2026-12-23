@@ -1,6 +1,6 @@
 # Folded Space
 
-> **Preview:** Folded Space is in early preview (`0.2.0`, source-available Git checkout; there is no public package registry or binary installer channel yet). Features, commands and tool schemas may change without notice, and no guarantees are made. Feedback is welcome via [GitHub Issues](https://github.com/wolfmcnally/folded/issues).
+> **Preview:** Folded Space is in early preview (`0.2.1`, source-available Git checkout; there is no public package registry or binary installer channel yet). Features, commands and tool schemas may change without notice, and no guarantees are made. Feedback is welcome via [GitHub Issues](https://github.com/wolfmcnally/folded/issues).
 
 **One point of contact for many agents, across harnesses and machines.** With Folded Space, you can ask a single **Chief-of-Staff / Factotum** to assign work, follow up, and gather results from agents running in different harnesses on different devices. A **ChatGPT Dot** can fill that role today through the FoldedSpace MCP connector.
 
@@ -28,7 +28,7 @@ Folded Space is designed for a **trusted environment**, not for mutually untrust
 
 ## Quick start and installation
 
-**Source, version and channel:** folded `0.2.0` is distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet). Running `./bin/setup` provisions an isolated virtualenv in `project/.venv` invoked via `./bin/python -m folded.cli` (or `uv sync --locked` and `uv run --locked folded` from `project/`). Source setup does not install a global package, configure a live `harness.json` adapter profile, start a background service or deploy a plugin.
+**Source, version and channel:** folded `0.2.1` is distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet). Running `./bin/setup` provisions an isolated virtualenv in `project/.venv` invoked via `./bin/python -m folded.cli` (or `uv sync --locked` and `uv run --locked folded` from `project/`). Source setup does not install a global package, configure a live `harness.json` adapter profile, start a background service or deploy a plugin.
 
 **Prerequisites:** a Unix environment with native Unix sockets (qualified on macOS arm64; Linux and Windows are not qualified), `uv` `>= 0.9.26` and managed Python `3.11` (`project/.python-version`; runtime requires Python `>= 3.11`). Native worker delivery and observation additionally require a separate local checkout of [Harness `v0.1.3`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.3) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) and a qualified `harness.v1` profile (`harness.json`) on each machine; the smoke check below needs none.
 

@@ -350,7 +350,7 @@ def create_mcp(client: Client) -> MCPServer:
     server = FoldedSpace(
         "folded-space",
         title="FoldedSpace",
-        version="0.2.0",
+        version="0.2.1",
         extensions=[CoordinatorEvents(client)],
         middleware=[event_capability],
         instructions=(

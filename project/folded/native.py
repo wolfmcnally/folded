@@ -43,6 +43,8 @@ from folded.vendor import (
 )
 
 NATIVE_BUDGET = 10.0
+# Harness can spend up to 15 s awaiting native AGY resume before it sends any input.
+AGY_DELIVERY_BUDGET = 25.0
 # Existing reservation for the native delivery header and request encoding.
 MESSAGE_ARRAY_BYTES = MAX_PROMPT - 8192
 # Each worker_trust call (a dry run, then at most one apply) keeps the whole creation inside
@@ -343,7 +345,7 @@ class CodexConnection:
             self.request(
                 "initialize",
                 {
-                    "clientInfo": {"name": "folded", "version": "0.2.0"},
+                    "clientInfo": {"name": "folded", "version": "0.2.1"},
                     "capabilities": {"experimentalApi": True},
                 },
             )
@@ -1459,9 +1461,9 @@ class Native:
                     "uncertain", "Native attempt already began; reconcile without replay"
                 )
             )
-        deadline = time.monotonic() + NATIVE_BUDGET
+        started = time.monotonic()
         lock = self._lock(thread)
-        if not lock.acquire(timeout=remaining(deadline)):
+        if not lock.acquire(timeout=remaining(started + NATIVE_BUDGET)):
             current = self.machine.reconcile_attempt(nexus_id, thread.as_dict(), attempt)
             if current["phase"] == "abandoned":
                 return NativeResult(
@@ -1498,7 +1500,10 @@ class Native:
                     "Check delivery_status before withdrawing and shortening or attaching content.",
                 )
             else:
-                result = self._send_harness(thread, route, payload, attempt, deadline)
+                delivery_budget = AGY_DELIVERY_BUDGET if thread.harness == "agy" else NATIVE_BUDGET
+                result = self._send_harness(
+                    thread, route, payload, attempt, started + delivery_budget
+                )
             self.machine.finish_attempt(row["key"], result.as_dict())
             return result
         finally:

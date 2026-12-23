@@ -10,6 +10,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -524,6 +525,21 @@ def test_agy_startup_timeout_settles_only_with_exact_cleanup_proof(host, proof):
         service._report(store, worker, attempt, messages, repeated.as_dict())
         assert store.status(message.id)["deliveries"][0] == copy
         assert host.operations() == ["deliver", "reconcile"]
+
+
+def test_agy_delivery_leaves_room_for_native_resume_with_the_same_lock_wait(host, monkeypatch):
+    worker = thread(host)
+    lock = Mock(wraps=host.native._lock(worker))
+    monkeypatch.setattr(host.native, "_lock", lambda target: lock)
+    host.replies(deliver=DELIVER)
+
+    result = host.native.deliver(str(uuid4()), worker, {"cwd": host.cwd}, str(uuid4()), [])
+
+    assert result.outcome == "uncertain"
+    assert host.operations() == ["deliver"]
+    assert 15 < host.requests()[0]["timeout_seconds"] <= 24
+    lock.acquire.assert_called_once()
+    assert 0 < lock.acquire.call_args.kwargs["timeout"] <= 10
 
 
 def test_a_delivery_is_uncertain_until_reconcile_finds_the_native_receipt(host):
