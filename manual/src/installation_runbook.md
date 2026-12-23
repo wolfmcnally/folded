@@ -6,21 +6,21 @@ The product is Folded Space. The Python package and CLI are `folded`. The ChatGP
 
 ## Prerequisites and supported environments
 
-`folded` `0.1.1` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
+`folded` `0.2.0` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
 
 | Requirement | Details |
 |---|---|
 | Operating system | Unix environment with native Unix sockets. Qualified on macOS arm64; Linux and Windows are not qualified. |
 | Python and `uv` | `uv` `>= 0.9.26` and managed Python `3.11` (`project/.python-version`; runtime requires Python `>= 3.11`). |
 | Optional manual build tools | `mdbook` `0.4.50` and `mdbook-admonish` `1.19.0` (provisioned locally with `./bin/docs setup` using Rust `1.91.1`, or already present on `PATH`). |
-| Optional native worker adapter | Separate local checkout of [Harness `v0.1.1`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.1) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex` and/or `agy`). Not needed for the disposable walkthroughs. |
+| Optional native worker adapter | Separate local checkout of [Harness `v0.1.2`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.2) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex` and/or `agy`). Not needed for the disposable walkthroughs. |
 
 ## Source checkout setup and offline verification
 
 Clone the repository, provision the isolated virtual environment in `project/.venv`, and verify the CLI and disposable loopback walkthrough:
 
 ```sh
-git clone --branch v0.1.1 https://github.com/wolfmcnally/folded.git
+git clone --branch v0.2.0 https://github.com/wolfmcnally/folded.git
 ```
 
 ```sh
@@ -59,12 +59,12 @@ To exercise offline wheel packaging, restart recovery and synthetic diagnostics,
 
 ## Optional Harness setup for real native workers
 
-Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`) requires a separate local [Harness `v0.1.1`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.1) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
+Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`) requires a separate local [Harness `v0.1.2`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.2) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
 
-1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.1.1` to commit `ae77e57d87c712cd1f12f6ab3d5c5869f7d14f50`.
+1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.1.2` to commit `7de3394e75603c9ff1847b6f2718c43857d82d52`.
 
 ```sh
-git clone --branch v0.1.1 https://github.com/wolfmcnally/harness.git
+git clone --branch v0.1.2 https://github.com/wolfmcnally/harness.git
 ```
 
 ```sh
@@ -74,7 +74,7 @@ cd harness
 Verify the release commit before installing. A mismatch must stop setup:
 
 ```sh
-test "$(git rev-parse HEAD)" = "ae77e57d87c712cd1f12f6ab3d5c5869f7d14f50" && ./bin/setup
+test "$(git rev-parse HEAD)" = "7de3394e75603c9ff1847b6f2718c43857d82d52" && ./bin/setup
 ```
 
 2. Run Harness's offline smoke and artifact-hash check from the Harness checkout root:
@@ -169,6 +169,14 @@ Export refuses an existing directory without modifying its files. Verify that th
 If you connect a remote client such as ChatGPT to your Folded MCP endpoint through an optional external tunnel such as OpenAI Secure MCP Tunnel, treat that tunnel as a separate component outside Folded Space. Folded does not install, manage, supervise or restart external tunnel clients, and an ordinary background tunnel process may exit during a host logout or reboot even when Folded itself restarts and remains healthy.
 
 To separate Folded health from tunnel connectivity, check Folded's own `/health` endpoint on the host first; if Folded responds normally while remote MCP clients cannot reach it, inspect the tunnel client's own status and health endpoints rather than restarting Folded or its workers. For reboot recovery or service supervision, consult the tunnel provider's supported operator guidance and verify both Folded `/health` and external tunnel readiness after login or reboot while respecting any intentional operator stop or park.
+
+## Ordinary public source releases
+
+Operator direction, 2026-12-23. Bug fixes for Harness and Folded are delivered as versioned, signed GitHub source releases in their existing public repositories. A qualified release designated as standard procedure carries the operator's standing authorization for its version bump, ordinary signed tag, non-force publication and release entry. The release owner keeps the exact-candidate gates, verifies the signed tag and the published source, and honors any applicable platform or signing confirmation. This authorization covers the existing repositories and release channel. Changes to publication scope, access, or deployment require their own authority.
+
+Build and qualify the exact release candidate, then dogfood that artifact in ordinary use before publishing its tag or release. Use the approved rollout procedure and existing permissions. For a native transport change, verify an actual delivery, same-session wake or resume, and a reply with synthetic data in a designated test session. Keep the installed version, artifact identity, and observed results with the release evidence. Publish the same qualified source and verify it against the dogfooded candidate.
+
+When Harness changes, dogfood its candidate before publishing the signed Harness release. Folded then pins that exact published Harness tag and commit, receives its own version bump of at least a patch, and passes its gates and dogfoods its exact pinned candidate before publication. Historical delivery recovery follows its own controls.
 
 ## Native interoperability checks and safe restarts
 
