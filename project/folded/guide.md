@@ -202,6 +202,8 @@ A write whose outcome is uncertain launches nothing and is never retried: the re
 
 ## Antigravity (agy) workers
 
+A legitimate runtime update does not disable an already authorized session. Folded uses the exact native address and asks the pinned Harness adapter to resume it through the installed provider. The adapter enforces current executable integrity, explicit host policy and workspace authorization. Resume does not require a historical vendor or adapter version check.
+
 `agy` is a third provider, reached only through the pinned Harness. Folded can create only Harness-owned agy sessions; any other native agy session is visible to discovery but cannot be adopted for mutation. Everything below needs the machine's Harness profile to qualify the operation for agy, or it refuses before any call.
 
 - Start: `worker.start` with `harness: agy`, `model` (an advertised agy model id such as `gemini-4-neon`) and `effort` (a thought level such as `low`, `medium`, `high`; Harness checks it against the native choices). `sandbox` and `approval_policy` refuse. Harness `create` makes the session in verified session-local `execution_mode: "auto"` (read back before prompt submission, no fallback); Folded never launches `agy` itself. The launch attempt id is Harness's creation correlation, so a lost reply is never repeated: an uncertain creation keeps its launch attempt and any session id it reported; inspect `worker.list` and Harness's receipts before trying again.

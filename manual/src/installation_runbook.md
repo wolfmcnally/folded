@@ -180,6 +180,8 @@ When Harness changes, dogfood its candidate before publishing the signed Harness
 
 ## Native interoperability checks and safe restarts
 
+A normal vendor update leaves session eligibility governed by the exact native session and workspace, the existing authorization controls and any explicit host runtime policy. Exercise same-session resume through the installed provider during dogfood.
+
 Before relying on live native workers, verify each vendor on isolated disposable sessions with ordinary native permissions:
 
 - **Claude Code:** confirm `claude --bg` launch, transcript `user-input` reconciliation and stopped-job revival through `shared_revival` (live interactive terminals remain intentionally unavailable).
