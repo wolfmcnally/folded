@@ -61,7 +61,7 @@ To exercise offline wheel packaging, restart recovery and synthetic diagnostics,
 
 Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`) requires a separate local [Harness `v0.1.4`](https://github.com/wolfmcnally/harness/releases/tag/v0.1.4) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
 
-1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.1.4` to commit `8904d92802b539a9e5dc55abfe74da81caae1597`.
+1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.1.4` to commit `5ffd43a994d9dfd154e41675d1ebe82c4244b3d8`.
 
 ```sh
 git clone --branch v0.1.4 https://github.com/wolfmcnally/harness.git
@@ -74,7 +74,7 @@ cd harness
 Verify the release commit before installing. A mismatch must stop setup:
 
 ```sh
-test "$(git rev-parse HEAD)" = "8904d92802b539a9e5dc55abfe74da81caae1597" && ./bin/setup
+test "$(git rev-parse HEAD)" = "5ffd43a994d9dfd154e41675d1ebe82c4244b3d8" && ./bin/setup
 ```
 
 2. Run Harness's offline smoke and artifact-hash check from the Harness checkout root:
