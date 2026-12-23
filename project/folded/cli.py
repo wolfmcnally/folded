@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import mimetypes
 import sys
 from collections.abc import Sequence
+from contextlib import nullcontext
+from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
 
 from folded.client import Client, RpcUnavailable
 from folded.machine import DEFAULT_PORT, Machine, server_url
-from folded.model import COMPONENTS, HARNESSES, UPDATABLE_HARNESSES, DeliveryError, Envelope
+from folded.model import (
+    COMPONENTS,
+    HARNESSES,
+    UPDATABLE_HARNESSES,
+    DeliveryError,
+    Envelope,
+    MessageTooLarge,
+)
 
 EVIDENCE_ACTIONS = {
     ("session", "activity"): "session.activity",
@@ -128,13 +139,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     serve.add_argument("--advertise", help="Reachable server origin; HTTPS outside loopback")
     serve.add_argument("--cert", type=Path)
     serve.add_argument("--key", type=Path)
+    serve.add_argument(
+        "--log-dir",
+        type=Path,
+        help="Directory for rotating, age- and size-bounded daemon stdout/stderr logs",
+    )
+    serve.add_argument(
+        "--log-max-bytes",
+        type=int,
+        help="Aggregate byte limit for --log-dir (default 200000000)",
+    )
+    serve.add_argument(
+        "--log-max-age-days",
+        type=int,
+        help="Age limit in days for logs in --log-dir (default 30)",
+    )
+    serve.add_argument(
+        "--log-rotate-bytes",
+        type=int,
+        help="Per-stream active log rotation threshold in bytes",
+    )
     plugin = command(
         "plugin", "Export a fresh FoldedSpace plugin bundle; does not install or deploy"
     )
     plugin.add_argument("--output", type=Path, required=True)
     plugin.add_argument("--url", default=f"http://127.0.0.1:{DEFAULT_PORT}")
     nexus = command("nexus").add_subparsers(dest="action", required=True)
-    for action in ["create", "list", "join", "rename", "evolve"]:
+    for action in ["create", "list", "join", "rename", "evolve", "storage"]:
         child = nexus.add_parser(action)
         _common(child)
         if action in {"create", "rename"}:
@@ -168,17 +199,78 @@ def main(argv: Sequence[str] | None = None) -> int:
         if action in {"subscribe", "unsubscribe"}:
             child.add_argument("--address", type=_value, required=True)
     send = command("send", "Prepare once, retain exact bytes, then submit")
-    send.add_argument("--from", dest="sender", type=_value, required=True)
-    _room(send, destination=True)
     send.add_argument("body")
-    send.add_argument("--topic")
-    send.add_argument("--reply-to")
+    limits = command("message-limits", "Check the UTF-8 budget before composing a message")
+    for delivery in (send, limits):
+        delivery.add_argument("--from", dest="sender", type=_value, required=True)
+        _room(delivery, destination=True)
+        delivery.add_argument("--topic")
+        delivery.add_argument("--reply-to")
+        delivery.add_argument(
+            "--attach",
+            action="append",
+            type=Path,
+            dest="attachments",
+            help="Attach a binary file (repeatable; up to 10 files, 2 MiB each, 8 MiB total)",
+        )
+        delivery.add_argument(
+            "--media-type",
+            action="append",
+            dest="media_types",
+            help="Optional explicit MIME type matching each --attach in order",
+        )
+    attachment_cmd = command(
+        "attachment", "List attachment metadata or retrieve exact binary bytes"
+    ).add_subparsers(dest="action", required=True)
+    att_list = attachment_cmd.add_parser("list", help="List attachment metadata without blob bytes")
+    _common(att_list)
+    att_list.add_argument("message_id")
+    att_list.add_argument("--as", dest="requester", type=_value, required=True)
+    att_get = attachment_cmd.add_parser("get", help="Retrieve one binary attachment")
+    _common(att_get)
+    att_get.add_argument("message_id")
+    att_get.add_argument("--index", type=int, required=True)
+    att_get.add_argument("--as", dest="requester", type=_value, required=True)
+    att_get.add_argument("--output", type=Path, help="Write exact raw bytes to this file")
     reply = command("reply")
     reply.add_argument("message_id")
     reply.add_argument("--from", dest="sender", type=_value, required=True)
     reply.add_argument("body")
     for name in ["retry", "status", "withdraw"]:
         command(name).add_argument("message_id")
+    messages_cmd = command(
+        "messages", "Permanent message deletion and rolling time/space retention"
+    ).add_subparsers(dest="action", required=True)
+    msg_delete = messages_cmd.add_parser(
+        "delete",
+        help="Permanently delete messages before a cutoff and/or down to a disk-space byte limit",
+    )
+    _common(msg_delete)
+    msg_delete.add_argument(
+        "--before", help="UTC date (YYYY-MM-DD) or ISO-8601 timestamp with offset"
+    )
+    msg_delete.add_argument(
+        "--max-bytes", type=int, help="Maximum on-disk nexus occupancy in bytes after reclamation"
+    )
+    msg_retention = messages_cmd.add_parser(
+        "retention", help="Read, configure or disable daily rolling age/space permanent deletion"
+    )
+    _common(msg_retention)
+    days_group = msg_retention.add_mutually_exclusive_group()
+    days_group.add_argument("--days", type=int, help="Delete messages older than this many days")
+    days_group.add_argument(
+        "--clear-days", action="store_true", help="Remove only the rolling age limit"
+    )
+    bytes_group = msg_retention.add_mutually_exclusive_group()
+    bytes_group.add_argument(
+        "--max-bytes", type=int, help="Keep nexus on-disk occupancy at or below this many bytes"
+    )
+    bytes_group.add_argument(
+        "--clear-max-bytes", action="store_true", help="Remove only the rolling space limit"
+    )
+    msg_retention.add_argument(
+        "--disable", action="store_true", help="Disable both rolling age and space limits"
+    )
     history = command("history")
     _room(history, destination=True)
     history.add_argument("--topic")
@@ -319,6 +411,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     inventory.add_argument("--machine-id", help="Destination machine; default this machine")
     inventory.add_argument("--harness", choices=list(HARNESSES))
     inventory.add_argument("--limit", type=int)
+    m_storage = machine_command.add_parser(
+        "storage", help="Report machine.sqlite and managed daemon log disk usage"
+    )
+    _common(m_storage)
+    m_storage.add_argument("--machine-id", help="Destination machine; default this machine")
+    m_retention = machine_command.add_parser(
+        "retention", help="Read, configure, disable or purge disposable machine.sqlite records"
+    )
+    _common(m_retention)
+    m_retention.add_argument("--machine-id", help="Destination machine; default this machine")
+    m_days_group = m_retention.add_mutually_exclusive_group()
+    m_days_group.add_argument("--days", type=int, help="Retain disposable records this many days")
+    m_days_group.add_argument("--clear-days", action="store_true", help="Disable age limit")
+    m_bytes_group = m_retention.add_mutually_exclusive_group()
+    m_bytes_group.add_argument(
+        "--max-bytes", type=int, help="Cap machine.sqlite occupancy in bytes"
+    )
+    m_bytes_group.add_argument("--clear-max-bytes", action="store_true", help="Disable byte limit")
+    m_retention.add_argument("--disable", action="store_true", help="Disable both machine limits")
+    m_retention.add_argument(
+        "--purge", action="store_true", help="Run disposable machine.sqlite cleanup immediately"
+    )
     maintenance = command(
         "maintenance", "Release evidence, nonexecuting plans and one provider CLI update"
     ).add_subparsers(dest="action", required=True)
@@ -434,12 +548,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "serve":
             import uvicorn
 
+            from folded.logs import BoundedLogManager
+            from folded.model import DEFAULT_LOG_MAX_AGE_DAYS, DEFAULT_LOG_MAX_BYTES
             from folded.service import SHUTDOWN_GRACE, Service, StoppingServer, create_app
 
             if not 1 <= args.port <= 65535:
                 raise DeliveryError("invalid-request", "Choose a port from 1 to 65535")
             if bool(args.cert) != bool(args.key):
                 raise DeliveryError("invalid-request", "TLS requires both --cert and --key")
+            if args.log_dir is None and any(
+                value is not None
+                for value in (args.log_max_bytes, args.log_max_age_days, args.log_rotate_bytes)
+            ):
+                raise DeliveryError("invalid-request", "Log retention options require --log-dir")
             local = args.host in {"127.0.0.1", "::1", "localhost"}
             if not local and (not args.cert or not args.advertise):
                 raise DeliveryError(
@@ -456,20 +577,51 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "invalid-request", "Advertised off-machine origin must be HTTPS"
                 )
             service = Service(Machine.open(args.state))
-            config = uvicorn.Config(
-                create_app(service, advertised_url=url),
-                host=args.host,
-                port=args.port,
-                ssl_certfile=str(args.cert) if args.cert else None,
-                ssl_keyfile=str(args.key) if args.key else None,
-                timeout_graceful_shutdown=SHUTDOWN_GRACE,
-            )
-            StoppingServer(config, service).run()
+            log_config = uvicorn.config.LOGGING_CONFIG
+            redirect = nullcontext()
+            if args.log_dir is not None:
+                log_manager = BoundedLogManager(
+                    args.log_dir,
+                    max_bytes=(
+                        DEFAULT_LOG_MAX_BYTES if args.log_max_bytes is None else args.log_max_bytes
+                    ),
+                    max_age_days=(
+                        DEFAULT_LOG_MAX_AGE_DAYS
+                        if args.log_max_age_days is None
+                        else args.log_max_age_days
+                    ),
+                    rotate_bytes=args.log_rotate_bytes,
+                )
+                service.log_manager = log_manager
+                redirect = log_manager.redirect_stdio()
+                # Uvicorn resolves sys.stdout/stderr during configuration.
+                log_config = {
+                    **log_config,
+                    "loggers": {
+                        **log_config["loggers"],
+                        "folded": log_config["loggers"]["uvicorn"],
+                    },
+                }
+            with redirect:
+                config = uvicorn.Config(
+                    create_app(service, advertised_url=url),
+                    host=args.host,
+                    port=args.port,
+                    ssl_certfile=str(args.cert) if args.cert else None,
+                    ssl_keyfile=str(args.key) if args.key else None,
+                    timeout_graceful_shutdown=SHUTDOWN_GRACE,
+                    log_config=log_config,
+                )
+                StoppingServer(config, service).run()
             return 0
         else:
             client = Client(Machine.open(args.state))
             nexus_id = args.nexus
-            if args.command not in {"nexus", "worker", "retry", "guide"} and not nexus_id:
+            if (
+                args.command not in {"nexus", "worker", "retry", "guide"}
+                and not (args.command == "machine" and args.action in {"storage", "retention"})
+                and not nexus_id
+            ):
                 raise DeliveryError("invalid-request", "Select the destination --nexus UUID")
             operation, values = args.command, {}
             if args.command == "guide":
@@ -538,6 +690,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                         for k in ("turn_id", "item_id", "boundary_id")
                         if getattr(args, k) is not None
                     }
+            elif args.command == "machine" and args.action == "storage":
+                operation = "machine.storage"
+                values = {"machine_id": args.machine_id} if args.machine_id else {}
+            elif args.command == "machine" and args.action == "retention":
+                operation = "machine.retention"
+                has_other = (
+                    args.days is not None
+                    or args.clear_days
+                    or args.max_bytes is not None
+                    or args.clear_max_bytes
+                )
+                if args.disable and has_other:
+                    raise DeliveryError(
+                        "invalid-request", "Pass --disable alone without other retention options"
+                    )
+                values = {"machine_id": args.machine_id} if args.machine_id else {}
+                if args.disable:
+                    values["retain_days"] = None
+                    values["max_bytes"] = None
+                else:
+                    if args.days is not None:
+                        values["retain_days"] = args.days
+                    elif args.clear_days:
+                        values["retain_days"] = None
+                    if args.max_bytes is not None:
+                        values["max_bytes"] = args.max_bytes
+                    elif args.clear_max_bytes:
+                        values["max_bytes"] = None
+                if args.purge:
+                    values["purge_now"] = True
             elif (args.command, getattr(args, "action", None)) in EVIDENCE_ACTIONS:
                 operation = EVIDENCE_ACTIONS[(args.command, args.action)]
                 values = {
@@ -621,16 +803,75 @@ def main(argv: Sequence[str] | None = None) -> int:
                     values = {"room": _selector(args)}
                     if args.action in {"subscribe", "unsubscribe"}:
                         values["address"] = args.address
-            elif args.command == "send":
+            elif args.command in {"send", "message-limits"}:
+                refs = None
+                encoded_blobs = None
+                if args.attachments:
+                    types = args.media_types or []
+                    if types and len(types) != len(args.attachments):
+                        raise DeliveryError(
+                            "invalid-request",
+                            "Provide either no --media-type or one per --attach in order",
+                        )
+                    refs = []
+                    encoded_blobs = []
+                    for idx, file_path in enumerate(args.attachments):
+                        raw = file_path.read_bytes()
+                        guessed = (
+                            types[idx]
+                            if types
+                            else (
+                                mimetypes.guess_type(file_path.name)[0]
+                                or "application/octet-stream"
+                            )
+                        )
+                        refs.append(
+                            {
+                                "media_type": guessed,
+                                "size_bytes": len(raw),
+                                "sha256": sha256(raw).hexdigest(),
+                                "filename": file_path.name,
+                            }
+                        )
+                        encoded_blobs.append(base64.b64encode(raw).decode("ascii"))
+                prepare_opts = {"topic": args.topic, "reply_to": args.reply_to}
+                if refs is not None:
+                    prepare_opts["attachments"] = refs
+                if args.command == "message-limits":
+                    result = client.call(
+                        "message.limits",
+                        {"sender": args.sender, "to": _selector(args), **prepare_opts},
+                        nexus_id,
+                    )
+                    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+                    return 0
                 envelope = client.prepare(
                     nexus_id,
                     args.sender,
                     _selector(args),
                     args.body,
-                    topic=args.topic,
-                    reply_to=args.reply_to,
+                    **prepare_opts,
                 )
-                result = client.submit(envelope)
+                result = client.submit(envelope, encoded_blobs)
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+                return 0
+            elif args.command == "attachment" and args.action == "list":
+                operation = "attachment.list"
+                values = {"message_id": args.message_id, "requester": args.requester}
+            elif args.command == "attachment" and args.action == "get":
+                result = client.call(
+                    "attachment.get",
+                    {
+                        "message_id": args.message_id,
+                        "index": args.index,
+                        "requester": args.requester,
+                    },
+                    nexus_id,
+                )
+                if args.output is not None:
+                    raw = base64.b64decode(result.pop("content_base64").encode("ascii"))
+                    args.output.write_bytes(raw)
+                    result["output"] = str(args.output)
                 print(json.dumps(result, ensure_ascii=False, sort_keys=True))
                 return 0
             elif args.command == "reply":
@@ -650,6 +891,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
             elif args.command in {"status", "withdraw"}:
                 values = {"message_id": args.message_id}
+            elif args.command == "messages" and args.action == "delete":
+                operation = "messages.delete"
+                values = {
+                    key: getattr(args, key)
+                    for key in ("before", "max_bytes")
+                    if getattr(args, key) is not None
+                }
+            elif args.command == "messages" and args.action == "retention":
+                operation = "messages.retention"
+                has_other = (
+                    args.days is not None
+                    or args.clear_days
+                    or args.max_bytes is not None
+                    or args.clear_max_bytes
+                )
+                if args.disable and has_other:
+                    raise DeliveryError(
+                        "invalid-request", "Pass --disable alone without other retention options"
+                    )
+                if args.disable:
+                    values = {"retain_days": None, "max_bytes": None}
+                else:
+                    values = {}
+                    if args.days is not None:
+                        values["retain_days"] = args.days
+                    elif args.clear_days:
+                        values["retain_days"] = None
+                    if args.max_bytes is not None:
+                        values["max_bytes"] = args.max_bytes
+                    elif args.clear_max_bytes:
+                        values["max_bytes"] = None
             elif args.command == "history":
                 values = {
                     "to": _selector(args),
@@ -702,6 +974,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     except DeliveryError as exc:
         body: dict[str, object] = {"reason": exc.reason, "detail": exc.detail}
+        if isinstance(exc, MessageTooLarge):
+            body["correction"] = exc.correction
         if isinstance(exc, RpcUnavailable):
             body["may_have_sent"] = exc.may_have_sent
         print(json.dumps({"error": body}), file=sys.stderr)

@@ -41,7 +41,7 @@ def execute(request: dict) -> dict:
     # Provider update: separate dry-run and real replies; a real call may stall past its budget.
     update_mode = mode.get("update") if operation == "update" else None
     if operation == "update" and request.get("max_bytes", 32768) < 8192:
-        # The producer's own request validation (_validate_update).
+        # The producer's own request validation (35cdf742 _validate_update).
         response.update(status="invalid", reason="invalid-request", target=None, correlation=None)
         return response
     if update_mode and not request.get("dry_run") and update_mode.get("real_sleep"):

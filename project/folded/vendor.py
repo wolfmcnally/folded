@@ -28,7 +28,7 @@ CONTROL_OPERATIONS = (
     "compact",
     "compact_status",
 )
-# Harness's own per-operation control budgets (harness.v1).
+# Harness's own per-operation control budgets (harness.v1 at cd79cb1).
 CONTROL_DEFAULT_TIMEOUT = {"compact": 25.0}
 CONTROL_MAX_TIMEOUT = {"compact": 120.0}
 # Each destination stage of one control has its own bound, so their sum is fixed in advance.
@@ -71,7 +71,7 @@ def rename_deadline(timeout: float) -> float:
     return LOCK_WAIT + LOOKUP_WAIT + timeout + CLEANUP_MARGIN + LOOKUP_WAIT
 
 
-# Read-only lifecycle evidence and nonexecuting maintenance plans (harness.v1).
+# Read-only lifecycle evidence and nonexecuting maintenance plans (harness.v1 at 7d72844).
 EVIDENCE_OPERATIONS = ("activity", "inventory", "release_check", "quiescence", "maintenance_plan")
 EVIDENCE_DEFAULT_TIMEOUT = 10.0
 EVIDENCE_MAX_TIMEOUT = 25.0
@@ -83,23 +83,23 @@ def evidence_deadline(timeout: float) -> float:
     return LOOKUP_WAIT + timeout + CLEANUP_MARGIN
 
 
-# Common wire cleanup enum standardized in harness.v1.
+# Common wire cleanup enum standardized in Harness d938aa8.
 CLEANUP_VALUES = frozenset({"not_needed", "ok", "failed", "unknown"})
-# Provider CLI updates (harness.v1 "update"): one machine, one provider, CLI only.
+# Provider CLI updates (harness.v1 "update" at d938aa8): one machine, one provider, CLI only.
 UPDATE_DEFAULT_TIMEOUT = 600.0
 UPDATE_DRY_DEFAULT_TIMEOUT = 25.0
 UPDATE_DRY_MAX_TIMEOUT = 25.0
 UPDATE_MAX_TIMEOUT = 600.0
-# New-worker naming (harness.v1 "worker_name"): pure, bus-handle constrained.
+# New-worker naming (harness.v1 "worker_name" at 3c940dc): pure, bus-handle constrained.
 WORKER_NAME_BYTES = 32768
 WORKER_NAME_FIELDS = frozenset({"name", "source", "prefix", "canonical_cwd"})
 WORKER_NAME_SOURCES = frozenset({"explicit", "project", "generated"})
-# New-worker trust (harness.v1 "worker_trust"): Claude, and agy
-# with its own plan projection.
+# New-worker trust (harness.v1 "worker_trust", projection pinned 2026-11-23): Claude, and agy
+# with its own plan projection (harness.v1 at 67a7677).
 WORKER_TRUST_BYTES = 32768
 WORKER_TRUST_SCHEMA = "harness.worker-trust-plan.v1"
 AGY_TRUST_SCHEMA = "harness.agy-trust-plan.v1"
-# agy creation (harness.v1 "create"): one durable intent per correlation.
+# agy creation (harness.v1 "create" at 67a7677): one durable intent per correlation.
 CREATE_BYTES = 65536
 CREATION_FIELDS = frozenset(
     {
@@ -654,6 +654,47 @@ class HarnessClient:
             raise HarnessFailure(
                 "harness-response-invalid", possible=operation == "deliver"
             ) from None
+
+    def prompt_limit(self, vendor: str) -> int | None:
+        """Read only qualified transport capabilities. Missing evidence is unknown."""
+        try:
+            command = self._command(vendor, "capabilities")
+            request = {
+                "protocol": PROTOCOL,
+                "operation": "capabilities",
+                "target": {"vendor": vendor},
+                "correlation": str(uuid4()),
+                "timeout_seconds": 2,
+                "max_bytes": MAX_RESPONSE,
+            }
+            result, _ = self._rpc(
+                command,
+                request,
+                time.monotonic() + 3,
+                {"not_started"},
+                possible=False,
+                extra=self._common_envelope,
+            )
+        except HarnessFailure:
+            return None
+        if (
+            result["status"] != "ok"
+            or result["partial"]
+            or result["truncated"]
+            or result["cleanup"] not in {"ok", "not_needed"}
+        ):
+            return None
+        data = result["data"]
+        profiles = data.get("input_profiles", {})
+        if not isinstance(profiles, dict) or not isinstance(profiles.get(vendor, {}), dict):
+            return None
+        profile = profiles.get(vendor, {})
+        limits = [
+            source["max_prompt_bytes"] for source in (data, profile) if "max_prompt_bytes" in source
+        ]
+        if not limits or any(type(value) is not int or value <= 0 for value in limits):
+            return None
+        return min(limits)
 
     def ensure_codex_daemon(self, endpoint: str, *, deadline: float) -> None:
         """Ask the pinned adapter to ready its exact managed endpoint before launch."""

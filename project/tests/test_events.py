@@ -71,7 +71,7 @@ def test_current_mcp_advertises_coordinator_events_without_replacing_tools(
                         for row in observed
                     ), "EVENT_CAPABILITY_MISSING_FROM_ACTUAL_HTTP_DISCOVERY"
                     tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-                    assert len(tools) == 44, "PUBLISHED_TOOL_COUNT_CHANGED"
+                    assert len(tools) == 53, "PUBLISHED_TOOL_COUNT_CHANGED"
                     for name, open_world in (
                         ("session_activity", False),
                         ("session_quiescence", False),
@@ -700,3 +700,43 @@ def test_public_https_transport_falls_back_across_validated_public_addresses(mon
     except CallbackError:
         pass
     assert tried == ["2606:4700:4700::1111", "8.8.8.8"], "TRANSPORT_STOPPED_AT_FIRST_ADDRESS"
+
+
+def test_events_skip_purged_cached_callback_and_deliver_fresh_once_across_purge_and_restart(
+    tmp_path,
+):
+    machine, store, sender, target, _, receiver, clock, source, params = event_fixture(tmp_path)
+    source.subscribe(params)
+
+    # Cache a pending callback by failing the first callback attempt with 503.
+    purged_msg = store.prepare(sender, target, "purge before retry", topic="work")
+    store.accept(purged_msg)
+    receiver.codes = [503]
+    source.tick()
+    delivered_so_far = len(receiver.notifications)
+
+    # Permanently delete all messages (empties messages + VACUUM + WAL truncate).
+    purged = store.purge_messages(before="2099-01-01")
+    assert purged["deleted_messages"] == 1 and store.disk_usage()["message_count"] == 0
+
+    # Advancing past backoff must NOT send the purged cached callback.
+    clock[0] += 65
+    source.tick()
+    assert len(receiver.notifications) == delivered_so_far, "PURGED_CACHED_CALLBACK_WAS_SENT"
+    assert (
+        source.status()["subscriptions"][0]["receipts"][-1]["reason"]
+        == "copy-cancelled-before-callback"
+    )
+
+    # Across a fresh EventSource restart, a newly accepted message is delivered exactly once.
+    restarted = EventSource(machine, transport=receiver, clock=lambda: clock[0])
+    fresh = store.prepare(sender, target, "fresh after purge and restart", topic="work")
+    store.accept(fresh)
+    restarted.tick()
+    restarted.tick()
+    fresh_hits = [
+        note[3]["data"]["message_id"]
+        for note in receiver.notifications
+        if note[3]["data"]["message_id"] == fresh.id
+    ]
+    assert fresh_hits == [fresh.id], "FRESH_EVENT_MISSING_OR_DUPLICATED_AFTER_PURGE_AND_RESTART"

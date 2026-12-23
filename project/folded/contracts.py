@@ -27,10 +27,38 @@ class HarnessObject(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class SizeCorrection(Record):
+    scope: Literal["native-message-array"]
+    unit: Literal["UTF-8 bytes"]
+    actual_bytes: int
+    allowed_bytes: int
+
+
+class MessageLimits(Record):
+    """One canonical message array, including metadata. Binary content travels separately."""
+
+    scope: Literal["native-message-array", "inbox-only"]
+    unit: Literal["UTF-8 bytes"]
+    actual_bytes: int
+    allowed_bytes: int | None
+    folded_max_bytes: int | None
+    destination_prompt_bytes: int | None = Field(
+        description="Smallest observed complete prompt cap. Null if none was verified."
+    )
+    destination_limit_unknown: bool
+    max_body_bytes: int | None = Field(
+        description="Space for JSON-escaped UTF-8 body content with these exact options."
+    )
+    max_attachments: int
+    max_attachment_bytes: int
+    max_total_attachment_bytes: int
+
+
 class Refusal(Record):
     """Returned with isError: true when Folded refuses or cannot complete the call. Nothing
     is retried for you; read reason and detail before deciding anything."""
 
+    correction: SizeCorrection | None = None
     reason: Reason = Field(description="Stable machine-readable refusal reason.")
     detail: str = Field(description="Human-readable explanation; may name what to inspect.")
     may_have_sent: bool | None = Field(
@@ -199,6 +227,164 @@ class NexusLabel(Record):
     name: str
 
 
+class NexusStorage(Record):
+    """Explicit on-disk nexus SQLite storage occupancy plus internal page and attachment stats."""
+
+    nexus_id: str
+    total_bytes: int = Field(
+        description="Total on-disk bytes across the nexus SQLite file plus its WAL and SHM files."
+    )
+    db_bytes: int = Field(description="Size of the main nexus SQLite file on disk in bytes.")
+    wal_bytes: int = Field(description="Size of the SQLite WAL sidecar file in bytes (0 if none).")
+    shm_bytes: int = Field(description="Size of the SQLite SHM sidecar file in bytes (0 if none).")
+    page_bytes: int = Field(description="SQLite page_count * page_size.")
+    free_bytes: int = Field(description="SQLite freelist_count * page_size reclaimable by VACUUM.")
+    message_count: int = Field(description="Current number of retained messages in this nexus.")
+    attachment_count: int = Field(
+        description="Current number of retained binary attachment blobs in this nexus."
+    )
+    attachment_bytes: int = Field(
+        description="Sum of raw attachment payload sizes in bytes in this nexus."
+    )
+    retain_days: int | None = Field(
+        description="Effective rolling age retention limit in days, or null if disabled."
+    )
+    max_bytes: int | None = Field(
+        description="Effective rolling on-disk byte limit, or null if disabled."
+    )
+
+
+class DeletedMessages(Record):
+    """Result of permanent message deletion and SQLite space reclamation."""
+
+    nexus_id: str
+    before: str | None = Field(
+        description="Normalized UTC cutoff timestamp applied, or null if space-only."
+    )
+    max_bytes: int | None = Field(description="On-disk byte limit applied, or null if cutoff-only.")
+    deleted_messages: int
+    deleted_deliveries: int
+    deleted_evidence: int
+    deleted_attachments: int
+    skipped_in_flight: int = Field(
+        description="Eligible messages kept because they had an active in_flight delivery."
+    )
+    total_bytes: int = Field(
+        description="Actual on-disk nexus occupancy in bytes after reclamation."
+    )
+    target_reached: bool | None = Field(
+        description="When max_bytes is set, whether total_bytes <= max_bytes after reclamation; "
+        "null when no max_bytes limit was requested."
+    )
+    unreached_reason: str | None = Field(
+        description="Why total_bytes still exceeds max_bytes when target_reached is false; "
+        "null otherwise."
+    )
+
+
+class RetentionSweep(DeletedMessages):
+    """Outcome of the most recent background rolling-retention sweep."""
+
+    swept_at: str = Field(description="UTC timestamp when the rolling sweep ran.")
+
+
+class MessageRetention(Record):
+    """Per-nexus daily rolling permanent-deletion policy and most recent sweep outcome."""
+
+    nexus_id: str
+    retain_days: int | None = Field(
+        description="Rolling age limit in days (messages older than this are deleted first); "
+        "null when disabled."
+    )
+    max_bytes: int | None = Field(
+        description="Rolling on-disk byte limit enforced after age deletion; null when disabled."
+    )
+    sweep_interval_seconds: int = Field(
+        description="Background sweep interval in seconds (86400 = once per day)."
+    )
+    last_sweep: RetentionSweep | None = Field(
+        description="Most recent background rolling sweep in this server process, or null."
+    )
+
+
+class LogStorage(Record):
+    """Managed daemon stdout/stderr log occupancy and active rotation limits."""
+
+    directory: str
+    total_bytes: int
+    active_bytes: int
+    archive_bytes: int
+    archive_count: int
+    max_bytes: int
+    max_age_days: int
+    rotate_bytes: int
+
+
+class OutboxReconciliation(Record):
+    machine_id: str
+    nexus_id: str
+    dry_run: bool
+    already_receipted: int
+    verified_accepted: int
+    legacy_unknown: int
+    pending_since_tracking: int
+    preview_digest: str
+    written: int
+
+
+class MachineStorage(Record):
+    """Local machine.sqlite occupancy, protected vs disposable counts, and optional daemon logs."""
+
+    machine_id: str
+    total_bytes: int = Field(
+        description="Total on-disk bytes across machine.sqlite plus its WAL and SHM files."
+    )
+    db_bytes: int
+    wal_bytes: int
+    shm_bytes: int
+    page_bytes: int
+    free_bytes: int
+    outbox_count: int
+    unresolved_outbox_count: int = Field(
+        description="Missing local receipts include older rows whose acceptance is unknown."
+    )
+    attempts_count: int
+    unresolved_attempts_count: int = Field(
+        description="Prepared, sending or uncertain attempts; protected from deletion."
+    )
+    workers_count: int = Field(description="Recorded Folded-created workers; never expired.")
+    retain_days: int | None
+    max_bytes: int | None
+    logs: LogStorage | None = Field(
+        description="Managed daemon log occupancy when --log-dir is enabled, else null."
+    )
+
+
+class MachineRetentionSweep(Record):
+    machine_id: str
+    swept_at: str
+    before: str | None
+    max_bytes: int | None
+    deleted_attempts: int
+    deleted_outbox: int
+    protected_attempts: int
+    protected_outbox: int
+    total_bytes: int
+    target_reached: bool | None
+    unreached_reason: str | None
+
+
+class MachineRetention(Record):
+    """Per-machine rolling retention for disposable machine.sqlite records (never identity,
+    workers or unresolved work)."""
+
+    machine_id: str
+    retain_days: int | None
+    max_bytes: int | None
+    sweep_interval_seconds: int
+    last_sweep: MachineRetentionSweep | None
+
+
 class Evolve(Record):
     implemented: Literal[False]
     detail: str
@@ -218,6 +404,40 @@ class Bounce(Record):
     reason: str
 
 
+class AttachmentRef(Record):
+    """Digest-bound attachment metadata inside an immutable envelope; never contains blob bytes."""
+
+    media_type: str = Field(description="Normalized ASCII MIME type/subtype.")
+    size_bytes: int = Field(description="Exact raw binary payload size in bytes.")
+    sha256: str = Field(description="SHA-256 hex digest of the raw binary payload.")
+    filename: str = Field(default=None, description="Optional safe basename; absent when omitted.")
+
+
+class AttachmentMeta(Record):
+    """Stored attachment metadata returned by list_attachments without loading raw BLOB bytes."""
+
+    attachment_id: str
+    index: int = Field(description="Zero-based attachment position on the message.")
+    media_type: str
+    filename: str | None
+    size_bytes: int
+    sha256: str
+
+
+class AttachmentList(Record):
+    nexus_id: str
+    message_id: str
+    attachments: list[AttachmentMeta]
+
+
+class AttachmentPayload(AttachmentMeta):
+    """Explicit binary attachment retrieval with exact base64-encoded bytes and media type."""
+
+    nexus_id: str
+    message_id: str
+    content_base64: str = Field(description="Exact raw binary bytes encoded as ASCII base64.")
+
+
 class Envelope(Record):
     """The immutable envelope; its canonical bytes define message_id."""
 
@@ -231,6 +451,10 @@ class Envelope(Record):
     topic: str = Field(default=None, description="Normalized topic; absent when none.")
     reply_to: str = Field(default=None, description="Message hash this replies to.")
     bounce: Bounce = Field(default=None, description="Transport bounce metadata only.")
+    attachments: list[AttachmentRef] = Field(
+        default=None,
+        description="Digest-bound binary attachment references; absent for text-only messages.",
+    )
 
 
 class Prepared(Record):
@@ -1051,6 +1275,12 @@ def result(name: str, *success: type[BaseModel]) -> type[RootModel]:
 NexusesResult = result("NexusesResult", Nexuses)
 NexusResult = result("NexusResult", NexusInfo)
 NexusLabelResult = result("NexusLabelResult", NexusLabel)
+NexusStorageResult = result("NexusStorageResult", NexusStorage)
+OutboxReconciliationResult = result("OutboxReconciliationResult", OutboxReconciliation)
+MachineStorageResult = result("MachineStorageResult", MachineStorage)
+MachineRetentionResult = result("MachineRetentionResult", MachineRetention)
+DeletedMessagesResult = result("DeletedMessagesResult", DeletedMessages)
+MessageRetentionResult = result("MessageRetentionResult", MessageRetention)
 EvolveResult = result("EvolveResult", Evolve)
 EndpointResult = result("EndpointResult", Endpoint)
 RegisteredResult = result("RegisteredResult", Registered)
@@ -1071,7 +1301,10 @@ ReleaseCheckResult = result("ReleaseCheckResult", ReleaseCheck)
 MaintenancePlanResult = result("MaintenancePlanResult", MaintenancePlan)
 ProviderUpdateResult = result("ProviderUpdateResult", ProviderUpdate)
 NameSyncResult = result("NameSyncResult", NameSync)
+MessageLimitsResult = result("MessageLimitsResult", MessageLimits)
 PreparedResult = result("PreparedResult", Prepared)
+AttachmentListResult = result("AttachmentListResult", AttachmentList)
+AttachmentResult = result("AttachmentResult", AttachmentPayload)
 StatusResult = result("StatusResult", MessageStatus)
 MessagesResult = result("MessagesResult", Messages)
 RoomResult = result("RoomResult", Room)

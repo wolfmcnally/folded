@@ -21,9 +21,18 @@ from websockets.sync.client import unix_connect
 
 from folded.launch import LaunchJournal, background_id, launch_output
 from folded.machine import Machine
-from folded.model import DeliveryError, Thread, canonical, identifier, name, utc_now
+from folded.model import (
+    DeliveryError,
+    Thread,
+    canonical,
+    compact_harness_evidence,
+    identifier,
+    name,
+    utc_now,
+)
 from folded.vendor import (
     CLEANUP_MARGIN,
+    MAX_PROMPT,
     WORKER_NAME_SOURCES,
     HarnessClient,
     HarnessFailure,
@@ -34,6 +43,8 @@ from folded.vendor import (
 )
 
 NATIVE_BUDGET = 10.0
+# Existing reservation for the native delivery header and request encoding.
+MESSAGE_ARRAY_BYTES = MAX_PROMPT - 8192
 # Each worker_trust call (a dry run, then at most one apply) keeps the whole creation inside
 # the caller's launch reply budget.
 TRUST_BUDGET = 5.0
@@ -1077,6 +1088,10 @@ class Native:
             return NativeResult("pending", exc.reason, {"consumer_process": exc.details})
 
     @staticmethod
+    def _compact_harness(result: dict) -> dict:
+        return compact_harness_evidence(result)
+
+    @staticmethod
     def _transport_result(result: dict, *, reconciliation: bool = False) -> NativeResult:
         receipts = [
             row
@@ -1088,9 +1103,18 @@ class Native:
             and len(row["fingerprint"]) == 64
             and all(c in "0123456789abcdef" for c in row["fingerprint"])
         ]
-        evidence = {"harness": result}
+        evidence: dict[str, Any] = {"harness": Native._compact_harness(result)}
         if result["dispatch"] == "confirmed" and receipts:
-            evidence.update(receipts[-1])
+            winning = receipts[-1]
+            for key in (
+                "native_item_id",
+                "fingerprint",
+                "payload_transform",
+                "submitted_content_sha256",
+                "native_text_sha256",
+            ):
+                if winning.get(key) is not None:
+                    evidence[key] = winning[key]
             return NativeResult("delivered", "Exact native user-input evidence", evidence)
         if (
             result["dispatch"] == "not_started"
@@ -1409,6 +1433,14 @@ class Native:
             }
         )
 
+    @staticmethod
+    def message_budget(nexus_id: str, thread: Thread, prompt_limit: int | None) -> int:
+        # The empty array already contributes two bytes. Attempt IDs are fixed-width UUIDs.
+        header = len(Native.payload(nexus_id, thread, str(uuid4()), []).encode()) - 2
+        return max(
+            0, min(MESSAGE_ARRAY_BYTES, min(MAX_PROMPT, prompt_limit or MAX_PROMPT) - header)
+        )
+
     def deliver(
         self, nexus_id: str, thread: Thread, route: dict, attempt: str, messages: list[dict]
     ) -> NativeResult:
@@ -1454,7 +1486,19 @@ class Native:
                     if current["result"]
                     else NativeResult("uncertain", "Another call already began this exact attempt")
                 )
-            result = self._send_harness(thread, route, payload, attempt, deadline)
+            # A remote executor can change after reservation. Preserve attempt custody and
+            # report a definite pre-input refusal rather than handing over oversized text.
+            limit = self.vendor.prompt_limit(thread.harness)
+            budget = self.message_budget(nexus_id, thread, limit)
+            actual = len(canonical(messages).encode())
+            if actual > budget:
+                result = NativeResult(
+                    "pending",
+                    f"Native batch uses {actual} UTF-8 bytes, limit {budget}. No input sent. "
+                    "Check delivery_status before withdrawing and shortening or attaching content.",
+                )
+            else:
+                result = self._send_harness(thread, route, payload, attempt, deadline)
             self.machine.finish_attempt(row["key"], result.as_dict())
             return result
         finally:
@@ -1553,6 +1597,7 @@ class Native:
                     and resume.get("generation") == generation
                     and resume.get("attempted") is True
                     and resume.get("outcome") == "failed"
+                    and isinstance(row["payload"], str)
                 ):
                     result = NativeResult(
                         "not_delivered",
@@ -1560,11 +1605,11 @@ class Native:
                         result.evidence,
                     )
             if result.outcome in {"delivered", "not_delivered"}:
-                result = NativeResult(
-                    result.outcome,
-                    result.detail,
-                    {**result.evidence, "initial_result": row["result"]},
-                )
+                if result.outcome == "not_delivered":
+                    result.evidence["initial_result"] = initial
+                    result.evidence["submitted_payload_sha256"] = hashlib.sha256(
+                        row["payload"].encode()
+                    ).hexdigest()
                 self.machine.finish_attempt(row["key"], result.as_dict())
             return result
         except HarnessFailure as exc:

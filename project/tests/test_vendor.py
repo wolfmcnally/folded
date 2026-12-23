@@ -577,3 +577,169 @@ def test_direct_library_import_pins_origin_venv_and_blocks_cli_and_decoys(tmp_pa
             expected_possible,
         )
         assert (exc.value.details or {}).get("returncode") == 1
+
+
+def test_compact_transport_evidence_dedups_changing_observed_at_and_drops_initial_result(
+    tmp_path, isolated_environment
+):
+    from folded.model import Coordinator, canonical
+
+    machine = Machine.create(tmp_path / "machine")
+    nexus = machine.host("compact")["id"]
+    store = machine.store(nexus)
+    sender = Coordinator(str(uuid4()))
+    thread = Thread(machine.machine_id, "claude", str(uuid4()))
+    store.register(sender, "sender")
+    store.register(thread, "worker", {"cwd": str(tmp_path)})
+
+    env = store.prepare(sender, thread, "short task")
+    store.accept(env)
+    tranche = store.reserve(thread)
+    store.begin_transmission(tranche["attempt"])
+
+    control = isolated_environment.harness / "control.json"
+    native = Native(machine)
+    route = {"cwd": str(tmp_path)}
+    attempt = tranche["attempt"]
+    raw_blob = {"transcript_tail": "x" * 20000}
+
+    # Initial uncertain deliver with a 20 KB Harness data blob and normal consumer_process.
+    control.write_text(
+        json.dumps(
+            {
+                "response": {
+                    "status": "uncertain",
+                    "dispatch": "possible",
+                    "cleanup": "ok",
+                    "reason": "input-evidence-unresolved",
+                    "observed_at": "2026-12-13T00:00:00Z",
+                    "data": raw_blob,
+                }
+            }
+        )
+    )
+    initial = native.deliver(nexus, thread, route, attempt, tranche["messages"])
+    store.report(
+        env.id,
+        thread,
+        attempt,
+        initial.outcome,
+        {
+            **initial.evidence,
+            "message_id": env.id,
+            "recipient": thread.as_dict(),
+            "source": "native-executor",
+            "detail": initial.detail,
+        },
+    )
+
+    # 5 repeated uncertain reconciliations with changing observed_at and 20 KB data blobs.
+    for sec in range(1, 6):
+        control.write_text(
+            json.dumps(
+                {
+                    "response": {
+                        "status": "uncertain",
+                        "dispatch": "possible",
+                        "cleanup": "ok",
+                        "reason": "input-evidence-unresolved",
+                        "observed_at": f"2026-12-13T00:00:0{sec}Z",
+                        "data": raw_blob,
+                    }
+                }
+            )
+        )
+        rec = native.reconcile(nexus, thread, route, attempt)
+        store.report(
+            env.id,
+            thread,
+            attempt,
+            rec.outcome,
+            {
+                **rec.evidence,
+                "message_id": env.id,
+                "recipient": thread.as_dict(),
+                "source": "native-executor",
+                "detail": rec.detail,
+            },
+        )
+
+    mid_evidence = store.status(env.id)["deliveries"][0]["evidence"]
+    # Initial deliver (1) + 1 deduplicated reconcile row across all 5 changing observed_at polls.
+    assert len(mid_evidence) == 2, "CHANGING_OBSERVED_AT_BROKE_RECONCILE_DEDUP"
+
+    # Confirmed reconciliation preserves exact receipt identity, drops initial_result and raw blobs.
+    control.write_text(
+        json.dumps(
+            {
+                "response": {
+                    "status": "ok",
+                    "dispatch": "confirmed",
+                    "cleanup": "ok",
+                    "observed_at": "2026-12-13T00:01:00Z",
+                    "data": raw_blob,
+                    "evidence": [
+                        {
+                            "kind": "user-input",
+                            "source": "vendor-transcript",
+                            "session_id": thread.session_id,
+                            "fingerprint": "b" * 64,
+                            "native_item_id": "item-42",
+                            "observed_at": "2026-12-13T00:01:00Z",
+                        }
+                    ],
+                }
+            }
+        )
+    )
+    final = native.reconcile(nexus, thread, route, attempt)
+    store.report(
+        env.id,
+        thread,
+        attempt,
+        final.outcome,
+        {
+            **final.evidence,
+            "message_id": env.id,
+            "recipient": thread.as_dict(),
+            "source": "native-executor",
+            "detail": final.detail,
+        },
+    )
+    all_evidence = store.status(env.id)["deliveries"][0]["evidence"]
+    confirmed = all_evidence[-1]
+    assert (
+        confirmed.get("native_item_id") == "item-42"
+        and confirmed.get("fingerprint") == "b" * 64
+        and "initial_result" not in confirmed
+        and "observed_at" not in confirmed.get("harness", {})
+        and "data" not in confirmed.get("harness", {})
+        and len(canonical(all_evidence).encode("utf-8")) < 2048
+    ), "EVIDENCE_COMPACTION_FAILED_OR_KEPT_BLOAT"
+
+    # Repeated pending retries across fresh attempt UUIDs deduplicate to 1 evidence row.
+    pending_msg = store.prepare(sender, thread, "retry pending")
+    store.accept(pending_msg)
+    for _ in range(4):
+        tr = store.reserve(thread)
+        store.report(
+            pending_msg.id,
+            thread,
+            tr["attempt"],
+            "pending",
+            {
+                "harness": {
+                    "operation": "deliver",
+                    "status": "unavailable",
+                    "dispatch": "not_started",
+                    "reason": "busy",
+                },
+                "message_id": pending_msg.id,
+                "recipient": thread.as_dict(),
+                "source": "native-executor",
+                "detail": "busy",
+            },
+        )
+    assert len(store.status(pending_msg.id)["deliveries"][0]["evidence"]) == 1, (
+        "REPEATED_PENDING_RETRIES_BLOATED_EVIDENCE"
+    )

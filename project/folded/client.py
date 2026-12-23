@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from folded.machine import Machine, server_url
-from folded.model import REASONS, DeliveryError, Envelope, canonical
+from folded.model import REASONS, DeliveryError, Envelope, MessageTooLarge, canonical
 from folded.vendor import (
     ADOPTION_WAIT,
     CONTROL_DEFAULT_TIMEOUT,
@@ -43,7 +43,7 @@ WORKER_START_TIMEOUT = (
     + 30
 )
 
-MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 # Operations whose first use of an unregistered exact address adopts it before running.
 ADOPTING_OPERATIONS = frozenset({"prepare", "session.trace", "session.snapshot", "session.cancel"})
@@ -172,6 +172,22 @@ def rpc(
             ) from exc
         if isinstance(value, dict) and set(value) == {"error"}:
             error = value["error"]
+            if isinstance(error, dict) and error.get("reason") == "message-too-large":
+                correction = error.get("correction")
+                if isinstance(correction, dict):
+                    actual, allowed = (
+                        correction.get("actual_bytes"),
+                        correction.get("allowed_bytes"),
+                    )
+                    if type(actual) is int and type(allowed) is int and actual > allowed >= 0:
+                        refusal = MessageTooLarge(actual, allowed)
+                        if (
+                            correction == refusal.correction
+                            and isinstance(error.get("detail"), str)
+                            and set(error) == {"reason", "detail", "correction"}
+                        ):
+                            raise refusal
+                raise RpcUnavailable("Malformed size correction", may_have_sent=True)
             if (
                 isinstance(error, dict)
                 and set(error) == {"reason", "detail"}
@@ -197,7 +213,13 @@ class Client:
     def call(
         self, operation: str, arguments: dict[str, Any] | None = None, nexus_id: str | None = None
     ) -> Any:
-        if operation in {"worker.start", "worker.list", "session.discover"}:
+        if operation in {
+            "worker.start",
+            "worker.list",
+            "session.discover",
+            "machine.storage",
+            "machine.retention",
+        }:
             arguments = dict(arguments or {})
             arguments["machine_id"] = arguments.get("machine_id") or self.machine.machine_id
         url = self.machine.nexus(nexus_id)["url"] if nexus_id else self.machine.info()["server_url"]
@@ -354,18 +376,19 @@ class Client:
             )
         )
 
-    def submit(self, envelope: Envelope | dict) -> dict:
+    def submit(self, envelope: Envelope | dict, attachments: list[Any] | None = None) -> dict:
         if isinstance(envelope, dict):
             envelope = Envelope.from_dict(envelope)
         self.machine.nexus(envelope.nexus_id)
         self.machine.save_envelope(envelope.id, envelope.nexus_id, envelope.as_dict())
+        payload: dict[str, Any] = {"envelope": envelope.as_dict(), "message_id": envelope.id}
+        if attachments is not None:
+            payload["attachments"] = attachments
         for _ in range(2):
             try:
-                return self.call(
-                    "accept",
-                    {"envelope": envelope.as_dict(), "message_id": envelope.id},
-                    envelope.nexus_id,
-                )
+                accepted = self.call("accept", payload, envelope.nexus_id)
+                self.machine.mark_outbox_accepted(envelope.id, accepted["accepted_at"])
+                return accepted
             except RpcUnavailable:
                 continue
         raise DeliveryError(

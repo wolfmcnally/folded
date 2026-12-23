@@ -76,7 +76,7 @@ def qualified(machine):
 def test_every_tool_publishes_a_specific_resolvable_object_schema(tmp_path):
     machine = Machine.create(tmp_path / "machine")
     catalog = {tool.name: tool for tool in asyncio.run(create_mcp(Client(machine)).list_tools())}
-    assert len(catalog) == 44
+    assert len(catalog) == 53, "MESSAGE_LIMITS_CATALOG_SIZE"
     for name, tool in catalog.items():
         schema = tool.output_schema
         assert schema and schema != GENERIC, "GENERIC_SCHEMA:" + name
@@ -162,6 +162,41 @@ def test_messaging_results_and_refusals_conform(tmp_path, running_service):
                 await tools.call(
                     "withdraw_message", {"nexus_id": nexus, "message_id": post["message_id"]}
                 )
+                storage = await tools.call("nexus_storage", {"nexus_id": nexus})
+                assert storage["total_bytes"] > 0 and storage["message_count"] >= 2
+                ret = await tools.call("message_retention", {"nexus_id": nexus})
+                assert ret["retain_days"] == 30 and ret["max_bytes"] == 2_000_000_000
+                m_storage = await tools.call("machine_storage", {})
+                assert m_storage["total_bytes"] > 0 and m_storage["retain_days"] == 30
+                m_ret = await tools.call(
+                    "machine_retention", {"retain_days": 14, "purge_now": True}
+                )
+                assert m_ret["retain_days"] == 14 and m_ret["last_sweep"] is not None
+                ret_set = await tools.call(
+                    "message_retention",
+                    {"nexus_id": nexus, "retain_days": 30, "max_bytes": 10000000},
+                )
+                assert ret_set["retain_days"] == 30 and ret_set["max_bytes"] == 10000000
+                ret_clear = await tools.call(
+                    "message_retention", {"nexus_id": nexus, "clear_retain_days": True}
+                )
+                assert ret_clear["retain_days"] is None and ret_clear["max_bytes"] == 10000000
+                ret_off = await tools.call(
+                    "message_retention", {"nexus_id": nexus, "disable": True}
+                )
+                assert ret_off["retain_days"] is None and ret_off["max_bytes"] is None
+                ret_conflict = await tools.call(
+                    "message_retention",
+                    {"nexus_id": nexus, "retain_days": 7, "disable": True},
+                    error=True,
+                )
+                assert ret_conflict["reason"] == "invalid-request"
+                deleted = await tools.call(
+                    "delete_messages", {"nexus_id": nexus, "before": "2000-01-01"}
+                )
+                assert deleted["deleted_messages"] == 0 and deleted["target_reached"] is None
+                bad_del = await tools.call("delete_messages", {"nexus_id": nexus}, error=True)
+                assert bad_del["reason"] == "invalid-request"
                 await tools.call("guide")
                 await tools.call("workers")
                 foreign = dict(direct["envelope"], nexus_id=str(uuid4()))
@@ -181,6 +216,146 @@ def test_messaging_results_and_refusals_conform(tmp_path, running_service):
                 unknown = await tools.client.call_tool("no_such_tool", {})
                 assert unknown.is_error and unknown.structured_content is None
                 assert "Unknown tool" in unknown.content[0].text
+
+        run(exercise)
+
+
+def test_mcp_binary_attachments_and_storage_cross_machine_round_trip(tmp_path, running_service):
+    import base64
+
+    host = Machine.create(tmp_path / "host")
+    satellite = Machine.create(tmp_path / "satellite")
+    with running_service(host) as host_srv, running_service(satellite) as sat_srv:
+        host_client = Client(host)
+        nexus = host_client.call("nexus.create", {"name": "xattach"})["nexus_id"]
+        Client(satellite).call("nexus.join", {"url": host_srv.url, "nexus_id": nexus})
+
+        async def exercise():
+            # Connect MCP client to the satellite; every call routes across machines to host.
+            async with connected(sat_srv.url) as tools:
+                for required_tool in (
+                    "nexus_storage",
+                    "delete_messages",
+                    "message_retention",
+                    "list_attachments",
+                    "get_attachment",
+                ):
+                    assert required_tool in tools.catalog, (
+                        "MCP_TOOL_NOT_DISCOVERED:" + required_tool
+                    )
+
+                alice = await tools.call(
+                    "create_coordinator", {"nexus_id": nexus, "handle": "alice"}
+                )
+                bob = await tools.call("create_coordinator", {"nexus_id": nexus, "handle": "bob"})
+                eve = await tools.call("create_coordinator", {"nexus_id": nexus, "handle": "eve"})
+                initial_storage = await tools.call("nexus_storage", {"nexus_id": nexus})
+                assert (
+                    initial_storage["message_count"] == 0
+                    and initial_storage["attachment_count"] == 0
+                    and initial_storage["attachment_bytes"] == 0
+                )
+
+                png = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 100
+                blob = bytes(reversed(range(256))) * 60
+                png_b64 = base64.b64encode(png).decode("ascii")
+                blob_b64 = base64.b64encode(blob).decode("ascii")
+                prepared = await tools.call(
+                    "prepare_message",
+                    {
+                        "nexus_id": nexus,
+                        "sender": alice["address"],
+                        "to": bob["address"],
+                        "body": "cross-machine screenshot",
+                        "attachments": [
+                            {
+                                "media_type": "image/png",
+                                "filename": "shot.png",
+                                "content_base64": png_b64,
+                            },
+                            {
+                                "media_type": "application/octet-stream",
+                                "filename": "raw.bin",
+                                "content_base64": blob_b64,
+                            },
+                        ],
+                    },
+                )
+                accepted = await tools.call(
+                    "submit_message",
+                    {
+                        "nexus_id": nexus,
+                        "envelope": prepared["envelope"],
+                        "attachments": [png_b64, blob_b64],
+                    },
+                )
+                # Retry submits cleanly without duplicating attachments.
+                await tools.call(
+                    "submit_message",
+                    {
+                        "nexus_id": nexus,
+                        "envelope": prepared["envelope"],
+                        "attachments": [png_b64, blob_b64],
+                    },
+                )
+                with_att = await tools.call("nexus_storage", {"nexus_id": nexus})
+                assert (
+                    with_att["message_count"] == 1
+                    and with_att["attachment_count"] == 2
+                    and with_att["attachment_bytes"] == len(png) + len(blob)
+                ), "MCP_STORAGE_COUNTS_WRONG_AFTER_ATTACH"
+
+                listed = await tools.call(
+                    "list_attachments",
+                    {
+                        "nexus_id": nexus,
+                        "message_id": accepted["message_id"],
+                        "requester": bob["address"],
+                    },
+                )
+                assert len(listed["attachments"]) == 2 and all(
+                    "content_base64" not in row for row in listed["attachments"]
+                ), "MCP_LIST_ATTACHMENTS_LEAKED_BYTES"
+                got = await tools.call(
+                    "get_attachment",
+                    {
+                        "nexus_id": nexus,
+                        "message_id": accepted["message_id"],
+                        "index": 0,
+                        "requester": bob["address"],
+                    },
+                )
+                assert (
+                    base64.b64decode(got["content_base64"]) == png
+                    and got["media_type"] == "image/png"
+                    and got["filename"] == "shot.png"
+                ), "MCP_CROSS_MACHINE_ATTACHMENT_ROUND_TRIP_MISMATCH"
+                refused = await tools.call(
+                    "get_attachment",
+                    {
+                        "nexus_id": nexus,
+                        "message_id": accepted["message_id"],
+                        "index": 0,
+                        "requester": eve["address"],
+                    },
+                    error=True,
+                )
+                assert refused["reason"] == "unknown-destination"
+
+                pruned = await tools.call(
+                    "delete_messages", {"nexus_id": nexus, "before": "2099-01-01"}
+                )
+                assert (
+                    pruned["deleted_messages"] == 1
+                    and pruned["deleted_attachments"] == 2
+                    and pruned["total_bytes"] < with_att["total_bytes"]
+                ), "MCP_DELETE_DID_NOT_PRUNE_ATTACHMENTS"
+                after = await tools.call("nexus_storage", {"nexus_id": nexus})
+                assert (
+                    after["message_count"] == 0
+                    and after["attachment_count"] == 0
+                    and after["attachment_bytes"] == 0
+                )
 
         run(exercise)
 
@@ -451,7 +626,7 @@ def test_older_launch_records_still_conform(tmp_path, running_service):
         None,
         "created",
     )
-    # The shape an earlier Folded persisted before native identity binding.
+    # The shape an earlier Folded persisted before native identity binding (live on MAIN).
     machine.record_worker(
         Thread(machine.machine_id, "claude", str(uuid4())).as_dict(),
         {"cwd": str(tmp_path)},
@@ -722,3 +897,272 @@ def test_empty_mcp_selectors_refuse_instead_of_falling_back_to_full_listings(
                 await tools.call("events_status", {"nexus_id": nexus})
 
         run(exercise)
+
+
+def test_destination_message_limits_and_correction(
+    tmp_path, running_service, isolated_environment, capsys
+):
+    import base64
+
+    from folded.cli import main
+    from folded.model import Coordinator
+
+    host = Machine.create(tmp_path / "host")
+    satellite = Machine.create(tmp_path / "satellite")
+    thread = Thread(satellite.machine_id, "claude", str(uuid4()))
+    artifact = isolated_environment.harness
+
+    def advertise(limit):
+        data = {
+            "max_prompt_bytes": 65536,
+            "input_profiles": {"claude": {"max_prompt_bytes": limit}},
+        }
+        replies = {
+            "capabilities": {"data": data},
+            "observe": {"data": {"exists": True}},
+            "deliver": {"dispatch": "queued"},
+        }
+        (artifact / "control.json").write_text(json.dumps({"by_operation": replies}))
+
+    with running_service(host) as server, running_service(satellite):
+        nexus = Client(host).call("nexus.create", {"name": "measure"})["nexus_id"]
+        Client(satellite).call("nexus.join", {"url": server.url, "nexus_id": nexus})
+        store = host.store(nexus)
+        store.register(Coordinator(str(uuid4())), "sender")
+        store.register(thread, "peer", {"cwd": str(tmp_path)})
+        target = {"sender": "sender", "to": "peer", "nexus_id": nexus}
+        cli = ["--state", str(host.root), "--nexus", nexus, "--from", "sender", "--to", "peer"]
+
+        async def exercise():
+            async with connected(server.url) as tools:
+                unknown = await tools.call("message_limits", target)
+                assert (
+                    unknown["destination_limit_unknown"],
+                    unknown["destination_prompt_bytes"],
+                    unknown["allowed_bytes"],
+                ) == (True, None, 57344), "UNKNOWN_TRANSPORT_MISREPRESENTED"
+
+                profile = satellite.root / "harness.json"
+                settings = json.loads(profile.read_text())
+                settings["qualified_operations"]["claude"].append("capabilities")
+                profile.write_text(json.dumps(settings))
+                advertise(4096)
+                limits = await tools.call("message_limits", target)
+                main(["message-limits", *cli])
+                preview = json.loads(capsys.readouterr().out)
+                budget = limits["max_body_bytes"]
+                body = 'é"\n' + "x" * (budget - 6)
+                direct = await tools.call("prepare_message", {**target, "body": body})
+                frame = {
+                    "nexus_id": nexus,
+                    "recipient": thread.as_dict(),
+                    "attempt": str(uuid4()),
+                    "messages": [direct],
+                }
+                prompt = "Folded delivery\n" + json.dumps(
+                    frame, ensure_ascii=False, separators=(",", ":")
+                )
+                assert (preview, len(prompt.encode())) == (limits, 4096), "WRONG_DESTINATION_BUDGET"
+
+                async def correction(name, args):
+                    result = await tools.client.call_tool(name, args)
+                    jsonschema.validate(
+                        result.structured_content, tools.catalog[name].output_schema
+                    )
+                    return result.is_error, result.structured_content
+
+                wrong = body + "!"
+                refused, error = await correction("prepare_message", {**target, "body": wrong})
+                code = main(["send", *cli, wrong])
+                diagnostic = json.loads(capsys.readouterr().err)["error"]
+                assert (
+                    refused,
+                    code,
+                    diagnostic == error,
+                    error["reason"],
+                    error["correction"],
+                    "--attach" in error["detail"],
+                    store.disk_usage()["message_count"],
+                ) == (
+                    True,
+                    1,
+                    True,
+                    "message-too-large",
+                    {
+                        "scope": "native-message-array",
+                        "unit": "UTF-8 bytes",
+                        "actual_bytes": limits["allowed_bytes"] + 1,
+                        "allowed_bytes": limits["allowed_bytes"],
+                    },
+                    True,
+                    0,
+                ), "OVERSIZE_CORRECTION_INCORRECT"
+
+                submit = {"nexus_id": nexus, "envelope": direct["envelope"]}
+                advertise(4095)
+                refused, error = await correction("submit_message", submit)
+                assert (refused, error.get("reason"), store.disk_usage()["message_count"]) == (
+                    True,
+                    "message-too-large",
+                    0,
+                ), "STALE_LIMIT_ACCEPTED_NEW_MAIL"
+
+                advertise(4096)
+                accepted = await tools.call("submit_message", submit)
+                advertise(2048)
+                retry = await tools.call("submit_message", submit)
+                raw = wrong.encode() * 30
+                blob = base64.b64encode(raw).decode()
+                short = await tools.call(
+                    "prepare_message",
+                    {
+                        **target,
+                        "body": "read attachment",
+                        "attachments": [{"media_type": "text/plain", "content_base64": blob}],
+                    },
+                )
+                await tools.call(
+                    "submit_message",
+                    {
+                        "nexus_id": nexus,
+                        "envelope": short["envelope"],
+                        "attachments": [blob],
+                    },
+                )
+                server.service.tick()
+                status = store.status(direct["message_id"])
+                held = status["deliveries"][0]
+                requests = [
+                    json.loads(line)
+                    for line in (artifact / "requests.jsonl").read_text().splitlines()
+                ]
+                sent = [
+                    json.loads(r["prompt"].split("\n", 1)[1])["messages"]
+                    for r in requests
+                    if r["operation"] == "deliver"
+                ]
+                got = await tools.call(
+                    "get_attachment",
+                    {
+                        "nexus_id": nexus,
+                        "message_id": short["message_id"],
+                        "index": 0,
+                        "requester": "peer",
+                    },
+                )
+                assert (
+                    accepted["message_id"] == retry["message_id"] == direct["message_id"],
+                    status["envelope"] == direct["envelope"],
+                    held["state"],
+                    held["attempt"],
+                    "withdraw" in held["reason"],
+                    sent == [[short]],
+                    base64.b64decode(got["content_base64"]) == raw,
+                ) == (True, True, "pending", None, True, True, True), (
+                    "CHANGED_LIMIT_LOST_OR_SENT_MAIL"
+                )
+
+        run(exercise)
+
+
+def test_reconcile_outbox_exact_host_evidence_only(tmp_path, running_service, monkeypatch):
+    host = Machine.create(tmp_path / "host")
+    sat = Machine.create(tmp_path / "sat")
+    with sat.db(write=True) as db:
+        db.execute("DROP TABLE outbox_tracked")  # v2 before tracking
+    with running_service(sat) as local:
+        with running_service(host) as remote:
+            client = Client(host)
+            nexus = client.call("nexus.create", {"name": "receipt"})["nexus_id"]
+            Client(sat).call("nexus.join", {"url": remote.url, "nexus_id": nexus})
+            for name in ("a", "b"):
+                client.call("coordinator.create", {"handle": name}, nexus)
+            args = {"nexus_id": nexus}
+            drafts = [client.prepare(nexus, "a", "b", f"fixture {i} é") for i in range(7)]
+            first, second, absent, pending, bad_local, bad_host, existing = drafts
+            accepted = {
+                d.id: client.submit(d)["accepted_at"] for d in (second, first, bad_local, bad_host)
+            }
+            sent = Client(sat).submit(existing)
+            sat.save_envelope(pending.id, nexus, pending.as_dict())
+            with sat.db(write=True) as db:
+                for d in (first, second, absent, bad_local, bad_host):
+                    db.execute(
+                        "INSERT INTO outbox VALUES (?,?,?)",
+                        (d.id, nexus, absent.canonical if d == bad_local else d.canonical),
+                    )
+            store = host.store(nexus)
+            with store._db(write=True) as db:
+                db.execute(
+                    "UPDATE messages SET envelope=? WHERE id=?", (absent.canonical, bad_host.id)
+                )
+
+            def receipts():
+                with sat.db() as db:
+                    return dict(db.execute("SELECT id,accepted_at FROM outbox_receipts"))
+
+            initial = {existing.id: sent["accepted_at"]}
+            assert receipts() == initial, "LIVE_RECEIPT_TIME"
+            original = folded.service.rpc
+
+            calls = []
+
+            def read_only(url, operation, arguments, nexus_id, **kwargs):
+                calls.append((operation, nexus_id))
+                result = original(url, operation, arguments, nexus_id, **kwargs)
+                if operation == "acceptance.receipts":
+                    result["receipts"] = dict(reversed(list(result["receipts"].items())))
+                return result
+
+            monkeypatch.setattr(folded.service, "rpc", read_only)
+
+            async def exercise():
+                async with connected(local.url) as tools:
+                    preview = await tools.call("reconcile_outbox", args)
+                    assert (
+                        preview["dry_run"] and preview["written"] == 0 and receipts() == initial
+                    ), "PREVIEW_MUTATED"
+                    assert (
+                        preview["verified_accepted"] == 2 and preview["already_receipted"] == 1
+                    ), "EXACT_MATCH"
+                    assert (
+                        preview["legacy_unknown"] == 3 and preview["pending_since_tracking"] == 1
+                    ), "UNPROVEN_CLASSIFICATION"
+                    stale = await tools.call(
+                        "reconcile_outbox", dict(args, apply_digest="wrong"), error=True
+                    )
+                    assert stale["reason"] == "invalid-state" and receipts() == initial, (
+                        "STALE_APPLY"
+                    )
+                    apply = dict(args, apply_digest=preview["preview_digest"])
+                    result = await tools.call("reconcile_outbox", apply)
+                    assert result["written"] == 2 and not result["dry_run"], "APPLY_COUNT"
+                    assert receipts() == {
+                        **initial,
+                        first.id: accepted[first.id],
+                        second.id: accepted[second.id],
+                    }, "HOST_TIMES_BY_ID"
+                    repeat = await tools.call("reconcile_outbox", apply)
+                    assert repeat["written"] == 0 and repeat["already_receipted"] == 3, (
+                        "DUPLICATE_WRITE"
+                    )
+                    assert (await tools.call("machine_storage"))["unresolved_outbox_count"] == 4, (
+                        "PROTECTED_REMAINDER"
+                    )
+                    assert (
+                        store.status(first.id)["deliveries"][0]["state"] == "pending"
+                        and store.disk_usage()["message_count"] == 5
+                    ), "HOST_MUTATION"
+
+            run(exercise)
+            assert set(calls) == {("acceptance.receipts", nexus)}, "UNEXPECTED_RPC"
+        before = receipts()
+
+        async def outage():
+            async with connected(local.url) as tools:
+                failure = await tools.call("reconcile_outbox", args, error=True)
+                assert failure["reason"] == "unavailable" and receipts() == before, (
+                    "OUTAGE_FALSE_SUCCESS"
+                )
+
+        run(outage)

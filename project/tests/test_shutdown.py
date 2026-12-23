@@ -133,7 +133,7 @@ def test_first_signal_sets_stopping_and_gate_refuses_before_any_side_effect(
     with running_service(machine, fake.native(machine)) as server:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "stop"})["nexus_id"]
-        sender = coordinator(client, nexus, "lead")
+        sender = coordinator(client, nexus, "clu")
         thread = worker(client, nexus, fake, machine)
         room = client.call("room.create", {"name": "ops"}, nexus)["name"]
         envelope = client.prepare(nexus, sender, "worker", "accepted before the stop")
@@ -202,7 +202,7 @@ def test_tick_stops_at_probe_and_reconcile_but_finishes_a_reserved_tranche(
     with running_service(machine, fake.native(machine)) as server:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "tick"})["nexus_id"]
-        sender = coordinator(client, nexus, "lead")
+        sender = coordinator(client, nexus, "clu")
         thread = worker(client, nexus, fake, machine)
         native = server.service.native
         probe = native.probe
@@ -256,7 +256,7 @@ def test_tick_starts_no_readiness_probe_after_the_stop_signal(
     with running_service(machine, fake.native(machine)) as server:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "probe"})["nexus_id"]
-        sender = coordinator(client, nexus, "lead")
+        sender = coordinator(client, nexus, "clu")
         thread = worker(client, nexus, fake, machine)
         envelope = client.prepare(nexus, sender, "worker", "no probe after the stop")
         client.submit(envelope)
@@ -290,7 +290,7 @@ def test_tick_stops_between_remote_reconcile_attempts(tmp_path, fake_claude, run
         client = Client(host)
         nexus = client.call("nexus.create", {"name": "reconcile"})["nexus_id"]
         Client(satellite).call("nexus.join", {"url": a.url, "nexus_id": nexus})
-        sender = coordinator(client, nexus, "lead")
+        sender = coordinator(client, nexus, "clu")
         remote = Thread(satellite.machine_id, "claude", str(uuid4()))
         remote_fake.live(remote.session_id, hold=True)
         client.call(
@@ -341,7 +341,7 @@ def test_stopping_refusal_from_a_destination_keeps_the_delivery_pending(
         client = Client(host)
         nexus = client.call("nexus.create", {"name": "refusal"})["nexus_id"]
         Client(satellite).call("nexus.join", {"url": a.url, "nexus_id": nexus})
-        sender = coordinator(client, nexus, "lead")
+        sender = coordinator(client, nexus, "clu")
         local = worker(client, nexus, local_fake, host)
         remote = Thread(satellite.machine_id, "claude", str(uuid4()))
         remote_fake.live(remote.session_id)

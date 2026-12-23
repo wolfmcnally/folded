@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -32,17 +33,25 @@ from folded.client import (
     update_reply_lost,
 )
 from folded.events import EventSource
+from folded.logs import BoundedLogManager
 from folded.machine import Machine, server_url
 from folded.model import (
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    MAX_MESSAGE_ATTACHMENT_BYTES,
     Coordinator,
     DeliveryError,
     Envelope,
+    MessageTooLarge,
     Thread,
+    _Room,
     address,
     canonical,
     identifier,
+    retention_cutoff,
 )
 from folded.native import (
+    MESSAGE_ARRAY_BYTES,
     NATIVE_BUDGET,
     POSTURE_FIELDS,
     Native,
@@ -63,7 +72,6 @@ from folded.vendor import (
     EVIDENCE_MAX_TIMEOUT,
     EVIDENCE_MIN_BYTES,
     LOOKUP_WAIT,
-    MAX_PROMPT,
     MAX_RESPONSE,
     RENAME_DEFAULT_TIMEOUT,
     RENAME_MAX_TIMEOUT,
@@ -134,12 +142,15 @@ COMPONENTS = ("cli", "daemon", "desktop")
 UPDATE_FIELDS = frozenset(
     {"timeout_seconds", "max_bytes", "harness", "components", "dry_run", "expected_executable"}
 )
-PREPARE_FIELDS = frozenset({"sender", "to", "body", "topic", "reply_to", "nonce", "sent_at"})
+PREPARE_FIELDS = frozenset(
+    {"sender", "to", "body", "topic", "reply_to", "nonce", "sent_at", "attachments"}
+)
 HISTORY_FIELDS = frozenset({"to", "topic", "prefix", "after", "limit"})
 NATIVE_EXECUTE_OPERATIONS = frozenset(
     {
         "native.resolve",
         "native.rename",
+        "native.limits",
         "native.probe",
         "native.observe",
         "native.trace",
@@ -167,6 +178,8 @@ RECONCILE_BUDGET = 5.0
 # A just-sent attempt whose receipt was unconfirmed gets one priority reconciliation
 # this long after sending, ahead of the backlog rotation.
 FRESH_RECEIPT_DELAY = 2.0
+# Seconds between rolling message-deletion sweeps per hosted nexus (once per day).
+RETENTION_INTERVAL = 86400.0
 # Bytes reserved beyond the measured identity fields for the destination's own result fields.
 WRAPPER_SLACK = 512
 
@@ -405,6 +418,12 @@ class Service:
         self._fresh: dict[tuple, float] = {}
         self._fresh_leads = False
         self._clock = time.monotonic
+        self._wall_clock = lambda: datetime.now(UTC)
+        self._retention_next: dict[str, float] = {}
+        self._last_sweep: dict[str, dict[str, Any]] = {}
+        self._machine_retention_next: float = 0.0
+        self._machine_last_sweep: dict[str, Any] | None = None
+        self.log_manager: BoundedLogManager | None = None
 
     def _nexus_info(self, row: dict) -> dict:
         label = self.machine.store(row["id"]).info()["name"] if row["path"] else row["name"]
@@ -1739,6 +1758,65 @@ class Service:
             failure = HarnessFailure("naming-error", possible=True)
             return naming("uncertain", post_check="unknown", result=control_failure(failure))
 
+    def _prompt_limit(self, nexus_id: str, thread: Thread, deadline: float) -> int | None:
+        if time.monotonic() >= deadline:
+            return None
+        try:
+            result = self._node(nexus_id, thread, "native.limits", {}, deadline=deadline)
+        except DeliveryError:
+            return None
+        limit = result.get("max_prompt_bytes") if isinstance(result, dict) else None
+        return limit if type(limit) is int and limit > 0 else None
+
+    def _message_limits(self, store: Any, envelope: Envelope) -> dict:
+        if isinstance(envelope.to, _Room):
+            recipients = [
+                address(member["address"])
+                for member in store.members(envelope.to.as_dict())
+                if member["managed"] and member["address"] != envelope.sender.as_dict()
+            ]
+        else:
+            recipients = [envelope.to]
+        # One capability read per machine and harness, with one shared room deadline.
+        limits: dict[tuple[str, str], int | None] = {}
+        deadline = time.monotonic() + 4
+        budgets = []
+        for thread in recipients:
+            if not isinstance(thread, Thread):
+                continue
+            key = thread.machine_id, thread.harness
+            if key not in limits:
+                limits[key] = self._prompt_limit(store.nexus_id, thread, deadline)
+            budgets.append(Native.message_budget(store.nexus_id, thread, limits[key]))
+        actual = len(
+            canonical([{"envelope": envelope.as_dict(), "message_id": envelope.id}]).encode()
+        )
+        allowed = min(budgets, default=None)
+        overhead = actual - (len(canonical(envelope.body).encode()) - 2)
+        known = [value for value in limits.values() if value is not None]
+        return {
+            "scope": "native-message-array" if budgets else "inbox-only",
+            "unit": "UTF-8 bytes",
+            "folded_max_bytes": MESSAGE_ARRAY_BYTES if budgets else None,
+            "destination_prompt_bytes": min(known, default=None),
+            "destination_limit_unknown": len(known) != len(limits),
+            "allowed_bytes": allowed,
+            "actual_bytes": actual,
+            "max_body_bytes": max(0, allowed - overhead) if allowed is not None else None,
+            "max_attachments": MAX_ATTACHMENTS_PER_MESSAGE,
+            "max_attachment_bytes": MAX_ATTACHMENT_BYTES,
+            "max_total_attachment_bytes": MAX_MESSAGE_ATTACHMENT_BYTES,
+        }
+
+    def _size_error(self, store: Any, envelope: Envelope) -> MessageTooLarge | None:
+        if isinstance(envelope.to, Coordinator):
+            return None
+        sizes = self._message_limits(store, envelope)
+        allowed = sizes["allowed_bytes"]
+        if allowed is not None and sizes["actual_bytes"] > allowed:
+            return MessageTooLarge(sizes["actual_bytes"], allowed)
+        return None
+
     def _execute(self, operation: str, args: dict, nexus_id: str) -> dict:
         if operation not in NATIVE_EXECUTE_OPERATIONS:
             raise DeliveryError("not-found", "Unknown executor operation")
@@ -1753,6 +1831,8 @@ class Service:
             return self.native.resolve(thread)
         if operation == "native.rename":
             return self._native_rename(nexus_id, thread, args)
+        if operation == "native.limits":
+            return {"max_prompt_bytes": self.native.vendor.prompt_limit(thread.harness)}
         if operation == "native.probe":
             _require(args, "route")
             return self.native.probe(thread, args["route"]).as_dict()
@@ -1843,7 +1923,9 @@ class Service:
             )
         for message in messages:
             envelope = Envelope.from_dict(message["envelope"])
-            status = self._host_call(nexus_id, "status", {"message_id": message["message_id"]})
+            status = self._host_call(
+                nexus_id, "status", {"message_id": message["message_id"], "for_delivery": True}
+            )
             if (
                 envelope.id != message["message_id"]
                 or envelope.nexus_id != nexus_id
@@ -1859,7 +1941,11 @@ class Service:
                 raise DeliveryError(
                     "stale-attempt", "Executor input has no exact recipient reservation"
                 )
-            if copy["cancellation_requested"] or copy["state"] not in {"in_flight", "uncertain"}:
+            if (
+                status["expired"]
+                or copy["cancellation_requested"]
+                or copy["state"] not in {"in_flight", "uncertain"}
+            ):
                 fenced = self.native.reconcile(nexus_id, thread, endpoint["route"], args["attempt"])
                 return fenced.as_dict()
             if not copy["transmitting"]:
@@ -1974,6 +2060,55 @@ class Service:
                 "machine_id": self.machine.machine_id,
                 "workers": self.machine.workers(),
                 "launch_attempts": self.native.launch_attempts(),
+            }
+        if operation == "machine.reconcile":
+            if set(args) - {"nexus_id", "apply_digest"}:
+                raise DeliveryError("invalid-request", "Unknown machine.reconcile field")
+            selected = identifier(args.get("nexus_id"))
+            return self.machine.reconcile_outbox(
+                selected,
+                lambda ids: self._host_call(selected, "acceptance.receipts", {"ids": ids}),
+                args.get("apply_digest"),
+            )
+        if operation == "machine.storage":
+            if set(args) - {"machine_id"}:
+                raise DeliveryError("invalid-request", "Unknown machine.storage field")
+            target = args.get("machine_id") or self.machine.machine_id
+            if target != self.machine.machine_id:
+                if not nexus_id:
+                    raise DeliveryError(
+                        "invalid-request", "Remote machine storage requires a NexusID"
+                    )
+                return rpc(self.machine.node(nexus_id, target), operation, args, nexus_id)
+            usage = self.machine.disk_usage()
+            usage["logs"] = self.log_manager.status() if self.log_manager is not None else None
+            return usage
+        if operation == "machine.retention":
+            allowed = {"machine_id", "retain_days", "max_bytes", "purge_now"}
+            if set(args) - allowed:
+                raise DeliveryError("invalid-request", "Unknown machine.retention field")
+            target = args.get("machine_id") or self.machine.machine_id
+            if target != self.machine.machine_id:
+                if not nexus_id:
+                    raise DeliveryError(
+                        "invalid-request", "Remote machine retention requires a NexusID"
+                    )
+                return rpc(self.machine.node(nexus_id, target), operation, args, nexus_id)
+            purge_now = args.get("purge_now", False)
+            if type(purge_now) is not bool:
+                raise DeliveryError("invalid-request", "purge_now must be boolean")
+            updates = {k: args[k] for k in ("retain_days", "max_bytes") if k in args}
+            if updates:
+                policy = self.machine.set_retention(**updates)
+                self._machine_retention_next = 0.0
+            else:
+                policy = self.machine.retention()
+            if purge_now:
+                self._run_machine_sweep(force=True)
+            return {
+                **policy,
+                "sweep_interval_seconds": int(RETENTION_INTERVAL),
+                "last_sweep": self._machine_last_sweep,
             }
         if operation == "guide":
             topic = args.get("topic", "folded")
@@ -2225,6 +2360,10 @@ class Service:
         if operation == "nexus.rename":
             _require(args, "name")
             return store.rename_nexus(args["name"])
+        if operation == "nexus.storage":
+            if args:
+                raise DeliveryError("invalid-request", "nexus.storage takes no arguments")
+            return store.disk_usage()
         if operation == "room.create":
             _require(args, "name")
             return store.create_room(args["name"])
@@ -2237,26 +2376,67 @@ class Service:
             _require(args, "room", "address")
             getattr(store, operation)(args["room"], args["address"])
             return {"members": store.members(args["room"])}
-        if operation == "prepare":
-            _require(args, "sender", "to", "body")
+        if operation in {"prepare", "message.limits"}:
+            _require(args, "sender", "to")
+            if operation == "prepare":
+                _require(args, "body")
             if set(args) - PREPARE_FIELDS:
                 raise DeliveryError("invalid-request", "Unknown prepare field")
             try:
                 store.lookup(args["sender"])
             except DeliveryError as exc:
                 raise DeliveryError("unknown-sender", exc.detail) from None
-            self._adopt(store, nexus_id, args["to"])
+            if operation == "prepare":
+                self._adopt(store, nexus_id, args["to"])
             options = {k: v for k, v in args.items() if k not in {"sender", "to", "body"}}
-            return store.prepare(args["sender"], args["to"], args["body"], **options).as_dict()
+            envelope = store.prepare(
+                args["sender"],
+                args["to"],
+                args.get("body", ""),
+                preview=operation == "message.limits",
+                **options,
+            )
+            if operation == "message.limits":
+                return self._message_limits(store, envelope)
+            if error := self._size_error(store, envelope):
+                raise error
+            return envelope.as_dict()
         if operation == "reply":
             _require(args, "original_id", "sender", "body")
-            return store.reply(args["original_id"], args["sender"], args["body"]).as_dict()
+            envelope = store.reply(args["original_id"], args["sender"], args["body"])
+            if error := self._size_error(store, envelope):
+                raise error
+            return envelope.as_dict()
         if operation == "accept":
             _require(args, "envelope")
-            return store.accept(Envelope.from_dict(args["envelope"]), args.get("message_id"))
-        if operation in {"status", "withdraw"}:
+            if set(args) - {"envelope", "message_id", "attachments"}:
+                raise DeliveryError("invalid-request", "Unknown accept field")
+            envelope = Envelope.from_dict(args["envelope"])
+            return store.accept(
+                envelope,
+                args.get("message_id"),
+                args.get("attachments"),
+                size_error=self._size_error(store, envelope),
+            )
+        if operation == "attachment.list":
+            _require(args, "message_id", "requester")
+            if set(args) - {"message_id", "requester"}:
+                raise DeliveryError("invalid-request", "Unknown attachment.list field")
+            return store.list_attachments(args["message_id"], args["requester"])
+        if operation == "attachment.get":
+            _require(args, "message_id", "index", "requester")
+            if set(args) - {"message_id", "index", "requester"}:
+                raise DeliveryError("invalid-request", "Unknown attachment.get field")
+            return store.get_attachment(args["message_id"], args["index"], args["requester"])
+        if operation == "acceptance.receipts":
+            _require(args, "ids")
+            return store.acceptance_receipts(args["ids"])
+        if operation == "status":
             _require(args, "message_id")
-            return getattr(store, operation)(args["message_id"])
+            return store.status(args["message_id"], for_delivery=args.get("for_delivery") is True)
+        if operation == "withdraw":
+            _require(args, "message_id")
+            return store.withdraw(args["message_id"])
         if operation == "inbox":
             _require(args, "address")
             return {"messages": store.inbox(args["address"], limit=args.get("limit", 100))}
@@ -2275,6 +2455,24 @@ class Service:
         if operation == "topics":
             _require(args, "room")
             return {"topics": store.topics(args["room"])}
+        if operation == "messages.delete":
+            if set(args) - {"before", "max_bytes"}:
+                raise DeliveryError("invalid-request", "Unknown messages.delete field")
+            return store.purge_messages(before=args.get("before"), max_bytes=args.get("max_bytes"))
+        if operation == "messages.retention":
+            if set(args) - {"retain_days", "max_bytes"}:
+                raise DeliveryError("invalid-request", "Unknown messages.retention field")
+            if args:
+                updates = {k: args[k] for k in ("retain_days", "max_bytes") if k in args}
+                policy = store.set_retention(**updates)
+                self._retention_next.pop(nexus_id, None)
+            else:
+                policy = store.retention()
+            return {
+                **policy,
+                "sweep_interval_seconds": int(RETENTION_INTERVAL),
+                "last_sweep": self._last_sweep.get(nexus_id),
+            }
         raise DeliveryError("not-found", "Unknown service operation")
 
     @staticmethod
@@ -2295,6 +2493,8 @@ class Service:
             try:
                 store.report(message["message_id"], thread, attempt, outcome, evidence)
             except DeliveryError as exc:
+                if exc.reason == "not-found":
+                    continue
                 if exc.reason not in {"stale-attempt", "invalid-state"}:
                     raise
                 current = store.status(message["message_id"])
@@ -2317,8 +2517,71 @@ class Service:
         delay = min(60.0, max(2.0, self._waiting.get(key, (0, 1))[1] * 2))
         self._waiting[key] = (self._clock() + delay, delay)
 
+    def _purge_due(self, store: Any) -> None:
+        now = self._clock()
+        if now < self._retention_next.get(store.nexus_id, 0.0):
+            return
+        days, max_bytes = store.retention_policy()
+        if days is not None or max_bytes is not None:
+            swept_at = self._wall_clock().astimezone(UTC)
+            before = retention_cutoff(days, swept_at)
+            result = store.purge_messages(before=before, max_bytes=max_bytes)
+            self._last_sweep[store.nexus_id] = {
+                **result,
+                "swept_at": swept_at.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+            }
+            if result["target_reached"] is False:
+                logger.warning(
+                    "Rolling retention could not reach max_bytes=%d in nexus %s "
+                    "(total_bytes=%d, reason=%s, skipped_in_flight=%d)",
+                    max_bytes,
+                    store.nexus_id,
+                    result["total_bytes"],
+                    result["unreached_reason"],
+                    result["skipped_in_flight"],
+                )
+            elif result["deleted_messages"]:
+                logger.info(
+                    "Rolling retention deleted %d message(s) in nexus %s (total_bytes=%d)",
+                    result["deleted_messages"],
+                    store.nexus_id,
+                    result["total_bytes"],
+                )
+        self._retention_next[store.nexus_id] = self._clock() + RETENTION_INTERVAL
+
+    def _run_machine_sweep(self, *, force: bool = False) -> None:
+        now = self._clock()
+        if not force and now < self._machine_retention_next:
+            return
+        days, max_bytes = self.machine.retention_policy()
+        if days is not None or max_bytes is not None:
+            swept_at = self._wall_clock().astimezone(UTC)
+            before = retention_cutoff(days, swept_at)
+            result = self.machine.purge_local(before=before, max_bytes=max_bytes)
+            self._machine_last_sweep = {
+                **result,
+                "swept_at": swept_at.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+            }
+            if result["target_reached"] is False:
+                logger.warning(
+                    "Machine local retention could not reach max_bytes=%d on %s "
+                    "(total_bytes=%d, reason=%s, protected_attempts=%d, protected_outbox=%d)",
+                    max_bytes,
+                    self.machine.machine_id,
+                    result["total_bytes"],
+                    result["unreached_reason"],
+                    result["protected_attempts"],
+                    result["protected_outbox"],
+                )
+        if self.log_manager is not None:
+            self.log_manager.prune()
+        self._machine_retention_next = self._clock() + RETENTION_INTERVAL
+
     def tick(self) -> None:
         """Deliver every participant's pending mail first, then reconcile within the budget."""
+        if self.stopping.is_set():
+            return
+        self._run_machine_sweep()
         work: list[tuple[tuple, Any, Thread]] = []
         for nexus in self.machine.nexuses():
             if self.stopping.is_set():
@@ -2326,6 +2589,7 @@ class Service:
             if not nexus["path"]:
                 continue
             store = self.machine.store(nexus["id"])
+            self._purge_due(store)
             for endpoint in store.participants():
                 if self.stopping.is_set():
                     return
@@ -2432,7 +2696,12 @@ class Service:
             return
         if self.stopping.is_set():
             return
-        tranche = store.reserve(thread, max_bytes=MAX_PROMPT - 8192)
+        limit = self._prompt_limit(store.nexus_id, thread, time.monotonic() + 4)
+        if self.stopping.is_set():
+            return
+        tranche = store.reserve(
+            thread, max_bytes=Native.message_budget(store.nexus_id, thread, limit)
+        )
         if tranche is None:
             self._backoff(pending_key)
             return
@@ -2485,9 +2754,14 @@ class Service:
             self._backoff(pending_key)
 
     def recover(self) -> None:
+        self.machine.migrate()
         for nexus in self.machine.nexuses():
             if nexus["path"]:
-                self.machine.store(nexus["id"]).recover()
+                store = self.machine.store(nexus["id"])
+                store.migrate()
+                store.recover()
+        if self.log_manager is not None:
+            self.log_manager.prune()
 
 
 def canonical_address(thread: Thread) -> str:
@@ -2526,9 +2800,10 @@ def create_app(
             )
             return JSONResponse({"result": result})
         except DeliveryError as exc:
-            return JSONResponse(
-                {"error": {"reason": exc.reason, "detail": exc.detail}}, status_code=400
-            )
+            error = {"reason": exc.reason, "detail": exc.detail}
+            if isinstance(exc, MessageTooLarge):
+                error["correction"] = exc.correction
+            return JSONResponse({"error": error}, status_code=400)
 
     async def health(request: Request) -> JSONResponse:
         try:

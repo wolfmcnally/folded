@@ -20,7 +20,7 @@ CLAUDE = "/opt/claude/bin/claude"
 
 
 def dry_reply(argv0=CLAUDE, outcome="planned"):
-    """Dry-run shape: one CLI row, nothing attempted."""
+    """The 35cdf742 dry-run shape: one CLI row, nothing attempted."""
     return {
         "status": "ok",
         "dispatch": "not_started",
@@ -55,7 +55,7 @@ def dry_reply(argv0=CLAUDE, outcome="planned"):
 
 
 def real_reply(**row):
-    """Completed-updater shape: dispatch possible and standardized cleanup ok."""
+    """The d938aa8 completed-updater shape: dispatch possible and standardized cleanup ok."""
     base = {
         "component": "cli",
         "attempted": True,

@@ -61,7 +61,7 @@ def test_registry_direct_multi_nexus_selection_and_native_machine_boundaries(
         cb.call("nexus.join", {"url": a.url, "nexus_id": one})
         assert Machine.open(first.root).machine_id == first.machine_id != second.machine_id
         assert {n["nexus_id"] for n in ca.call("nexus.list")["nexuses"]} == {one, two}
-        sender_one, sender_two = coordinator(ca, one, "lead"), coordinator(ca, two, "lead")
+        sender_one, sender_two = coordinator(ca, one, "clu"), coordinator(ca, two, "clu")
         thread = Thread(second.machine_id, "claude", str(uuid4()))
         fake_second.live(thread.session_id)
         for nexus, handle in [(one, "worker-one"), (two, "worker-two")]:
@@ -125,7 +125,7 @@ def test_public_codex_registration_loss_and_unreachability_are_distinct(
     with running_service(machine) as server:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "managed"})["nexus_id"]
-        sender = coordinator(client, nexus, "lead")
+        sender = coordinator(client, nexus, "clu")
         thread = Thread(machine.machine_id, "codex", fake_codex.session_id)
         args = {
             "address": thread.as_dict(),
@@ -181,7 +181,7 @@ def test_satellite_delayed_request_fence_and_partial_ack_do_not_invent_delivery(
         client = Client(host)
         nexus = client.call("nexus.create", {"name": "room"})["nexus_id"]
         Client(satellite).call("nexus.join", {"url": a.url, "nexus_id": nexus})
-        sender = coordinator(client, nexus, "lead")
+        sender = coordinator(client, nexus, "clu")
         thread = Thread(satellite.machine_id, "claude", str(uuid4()))
         fake.live(thread.session_id)
         client.call(
@@ -287,7 +287,7 @@ def test_sdk_http_coordinator_reconnect_rooms_and_exact_submission(tmp_path, run
                     "nexus_id"
                 ]
                 first = (
-                    await sdk.call_tool("create_coordinator", {"nexus_id": nexus, "handle": "lead"})
+                    await sdk.call_tool("create_coordinator", {"nexus_id": nexus, "handle": "clu"})
                 ).structured_content["address"]
                 second = (
                     await sdk.call_tool(
@@ -408,7 +408,7 @@ def test_cli_outbox_retry_plugin_export_and_second_server_refusal(
     with running_service(machine) as server:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "cli"})["nexus_id"]
-        _sender, target = coordinator(client, nexus, "lead"), coordinator(client, nexus, "other")
+        _sender, target = coordinator(client, nexus, "clu"), coordinator(client, nexus, "other")
         original = server.service.call
         accepted = []
 
@@ -421,7 +421,7 @@ def test_cli_outbox_retry_plugin_export_and_second_server_refusal(
 
         monkeypatch.setattr(server.service, "call", lost_response)
         args = ["--state", str(machine.root), "--nexus", nexus]
-        assert main([*args, "send", "--from", "lead", "--to", "other", "retain these bytes"]) == 1
+        assert main([*args, "send", "--from", "clu", "--to", "other", "retain these bytes"]) == 1
         error = json.loads(capsys.readouterr().err)
         assert error["error"]["reason"] == "unavailable"
         with machine.db() as db:
@@ -481,7 +481,7 @@ def test_background_restart_reconciles_without_resubmission_and_shutdown_drains_
     with running_service(machine, fake.native(machine)) as first:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "restart"})["nexus_id"]
-        sender = coordinator(client, nexus, "lead")
+        sender = coordinator(client, nexus, "clu")
         client.call(
             "register",
             {"address": thread.as_dict(), "handle": "worker", "route": fake.route()},
@@ -539,7 +539,7 @@ def test_offline_polling_retains_reason_without_attempt_or_evidence_growth(
     with running_service(machine, fake.native(machine)) as server:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "offline"})["nexus_id"]
-        sender = coordinator(client, nexus, "lead")
+        sender = coordinator(client, nexus, "clu")
         client.call(
             "register",
             {"address": thread.as_dict(), "handle": "worker", "route": fake.route()},
@@ -771,7 +771,7 @@ def test_dispatcher_never_repeats_a_refused_native_revival(
     with running_service(machine, native) as server:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "held"})["nexus_id"]
-        sender = coordinator(client, nexus, "lead")
+        sender = coordinator(client, nexus, "clu")
         client.call(
             "register",
             {"address": thread.as_dict(), "handle": "worker", "route": fake.route()},
@@ -825,3 +825,396 @@ def test_rpc_internal_error_is_not_masked_as_invalid_request_and_unregistered_st
         except DeliveryError as exc:
             bad = exc.reason
         assert bad == "invalid-request", "UNREGISTERED_START_ALLOWED_UNKNOWN_FIELD"
+
+
+def test_reconnect_enforces_configured_age_between_sweeps(
+    tmp_path, fake_claude, running_service, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    host = Machine.create(tmp_path / "host")
+    fake = fake_claude()
+    thread = Thread(host.machine_id, "claude", str(uuid4()))
+    with running_service(host, fake.native(host)) as server:
+        client = Client(host)
+        nexus = client.call("nexus.create", {"name": "reconnect"})["nexus_id"]
+        store = host.store(nexus)
+        sender = coordinator(client, nexus, "sender")
+        route = {"address": thread.as_dict(), "handle": "worker", "route": fake.route()}
+        client.call("register", route, nexus)
+        client.call("messages.retention", {"retain_days": 2}, nexus)
+        mono = [1000.0]
+        server.service._clock = lambda: mono[0]
+        expired, fresh = [
+            client.prepare(nexus, sender, "worker", text) for text in ("expired", "fresh")
+        ]
+        client.submit(expired)
+        client.submit(fresh)
+        server.service.tick()  # Offline, with the next sweep a day away.
+        now = datetime.now(UTC)
+
+        def set_age(env, seconds):
+            accepted = now - timedelta(days=2, seconds=seconds)
+            with store._db(write=True) as db:
+                db.execute(
+                    "UPDATE messages SET accepted_at=? WHERE id=?",
+                    (accepted.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), env.id),
+                )
+
+        set_age(expired, 60)
+        set_age(fresh, -60)
+        fake.live(thread.session_id)
+        client.call("register", route, nexus)
+        mono[0] += 90
+        pending = client.call("inbox", {"address": thread.as_dict()}, nexus)["messages"]
+        assert [m["message_id"] for m in pending] == [fresh.id], "EXPIRED_INBOX_COPY"
+        server.service.tick()
+        payloads = [json.loads(f["message"]["content"].split("\n", 1)[1]) for f in fake.frames]
+        assert (
+            [[m["message_id"] for m in p["messages"]] for p in payloads],
+            store.disk_usage()["message_count"],
+        ) == ([[fresh.id]], 2), "RECONNECT_AGE_BOUNDARY"
+
+        # A queued reservation can cross the cutoff before the host admits transmission.
+        racing = client.prepare(nexus, sender, "worker", "race")
+        client.submit(racing)
+        reserved = store.reserve(thread)
+        set_age(racing, 60)
+        assert (
+            store.begin_transmission(reserved["attempt"]),
+            store.purge_messages(before=now.date().isoformat())["skipped_in_flight"],
+        ) == ([], 0), "EXPIRED_RESERVATION_TRANSMITTED_OR_PINNED"
+
+        # Expire after host admission but before the executor verifies its exact copy.
+        delayed = client.prepare(nexus, sender, "worker", "delayed")
+        client.submit(delayed)
+        forward = server.service._node
+        checked = []
+
+        def delayed_node(nexus_id, target, operation, args, **kwargs):
+            if operation == "native.deliver":
+                set_age(delayed, 60)
+                checked.append(args["attempt"])
+            return forward(nexus_id, target, operation, args, **kwargs)
+
+        monkeypatch.setattr(server.service, "_node", delayed_node)
+        mono[0] += 90
+        server.service.tick()
+        assert (len(checked), len(fake.frames)) == (1, 1), "DELAYED_INPUT_ESCAPED_EXPIRY"
+
+
+def test_daily_rolling_retention_age_then_space_reconcile_and_shutdown(
+    tmp_path, fake_claude, running_service
+):
+    import sqlite3
+    from contextlib import closing
+    from datetime import UTC, datetime, timedelta
+
+    from folded.native import NativeResult
+    from folded.service import RETENTION_INTERVAL
+
+    machine = Machine.create(tmp_path / "machine")
+    fake = fake_claude()
+    with running_service(machine, fake.native(machine)) as server:
+        client = Client(machine)
+        nexus = client.call("nexus.create", {"name": "rolling"})["nexus_id"]
+        store = machine.store(nexus)
+        sender = coordinator(client, nexus, "boss")
+        peer = coordinator(client, nexus, "peer")
+        thread = Thread(machine.machine_id, "claude", str(uuid4()))
+        fake.live(thread.session_id)
+        client.call(
+            "register",
+            {"address": thread.as_dict(), "handle": "worker", "route": fake.route()},
+            nexus,
+        )
+
+        mono = [1000.0]
+        wall = [datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC)]
+        server.service._clock = lambda: mono[0]
+        server.service._wall_clock = lambda: wall[0]
+
+        def backdate(message_id: str, days_ago: int) -> None:
+            stamp = (
+                (wall[0] - timedelta(days=days_ago))
+                .isoformat(timespec="microseconds")
+                .replace("+00:00", "Z")
+            )
+            with closing(sqlite3.connect(store.path)) as db:
+                db.execute("UPDATE messages SET accepted_at=? WHERE id=?", (stamp, message_id))
+                db.commit()
+
+        # Shipped defaults are active (30 days, 2,000,000,000 bytes); explicit disable pauses it.
+        default_policy = client.call("messages.retention", {}, nexus)
+        assert default_policy == {
+            "nexus_id": nexus,
+            "retain_days": 30,
+            "max_bytes": 2_000_000_000,
+            "sweep_interval_seconds": int(RETENTION_INTERVAL),
+            "last_sweep": None,
+        }, "ROLLING_RETENTION_SHIPPED_DEFAULTS_WRONG"
+        expired_pending = client.prepare(nexus, sender, "worker", "old-pending:" + ("a" * 20000))
+        client.submit(expired_pending)
+        backdate(expired_pending.id, 45)
+        expired_coord = client.prepare(nexus, sender, peer, "old-coord:" + ("b" * 20000))
+        client.submit(expired_coord)
+        backdate(expired_coord.id, 40)
+        # Recent messages within 30 days, sized to exceed our synthetic space limit.
+        recent_ids = []
+        for idx, days_ago in enumerate((25, 20, 15, 10, 5, 1)):
+            env = client.prepare(nexus, sender, peer, f"recent-{idx}:" + ("c" * 24000))
+            client.submit(env)
+            client.call("acknowledge", {"message_id": env.id, "address": peer}, nexus)
+            backdate(env.id, days_ago)
+            recent_ids.append(env.id)
+
+        storage_before = client.call("nexus.storage", {}, nexus)
+        assert storage_before["message_count"] == 8
+
+        # Configure BOTH age (30 days) and space limit (cap well below 6 recent messages).
+        cap = storage_before["total_bytes"] - 100000
+        configured = client.call("messages.retention", {"retain_days": 30, "max_bytes": cap}, nexus)
+        assert configured["retain_days"] == 30 and configured["max_bytes"] == cap
+
+        # Next tick sweeps promptly: age first (expired pending is deleted before delivery!),
+        # then oldest in-window messages down to cap.
+        server.service.tick()
+        assert len(fake.frames) == 0, "EXPIRED_PENDING_MESSAGE_DELIVERED_BEFORE_ROLLING_PURGE"
+        after = client.call("messages.retention", {}, nexus)
+        sweep = after["last_sweep"]
+        assert (
+            sweep is not None
+            and sweep["target_reached"] is True
+            and sweep["total_bytes"] <= cap
+            and sweep["deleted_messages"] >= 4
+        ), "DAILY_ROLLING_AGE_THEN_SPACE_SWEEP_FAILED"
+        # Expired messages are gone, newest recent message remains.
+        with pytest.raises(DeliveryError) as missing:
+            client.call("status", {"message_id": expired_pending.id}, nexus)
+        assert missing.value.reason == "not-found"
+        assert (
+            client.call("status", {"message_id": recent_ids[-1]}, nexus)["message_id"]
+            == (recent_ids[-1])
+        )
+
+        # Daily cadence: another old message is NOT swept after 1 hour, IS swept after 24 hours.
+        next_old = client.prepare(nexus, sender, peer, "next-old")
+        client.submit(next_old)
+        backdate(next_old.id, 35)
+        mono[0] += 3600.0
+        server.service.tick()
+        assert client.call("status", {"message_id": next_old.id}, nexus)["message_id"] == (
+            next_old.id
+        ), "ROLLING_SWEEP_RAN_BEFORE_DAILY_INTERVAL"
+        mono[0] += RETENTION_INTERVAL
+        server.service.tick()
+        with pytest.raises(DeliveryError) as gone:
+            client.call("status", {"message_id": next_old.id}, nexus)
+        assert gone.value.reason == "not-found", "ROLLING_SWEEP_DID_NOT_RUN_AFTER_DAILY_INTERVAL"
+
+        # Late reconciliation report for a concurrently deleted uncertain message does not fail.
+        uncertain = client.prepare(nexus, sender, "worker", "late-reconcile")
+        client.submit(uncertain)
+        tranche = store.reserve(thread)
+        store.begin_transmission(tranche["attempt"])
+        store.report(
+            uncertain.id,
+            thread,
+            tranche["attempt"],
+            "uncertain",
+            {"message_id": uncertain.id, "recipient": thread.as_dict(), "source": "test"},
+        )
+        client.call("messages.delete", {"before": "2099-01-01"}, nexus)
+        server.service._report(
+            store,
+            thread,
+            tranche["attempt"],
+            [{"message_id": uncertain.id}],
+            NativeResult("delivered", "late arrival after delete").as_dict(),
+        )
+
+        # Stopping refuses all three operations and tick() skips rolling deletion while stopping.
+        server.service.stopping.set()
+        for op, args in (
+            ("nexus.storage", {}),
+            ("messages.delete", {"before": "2099-01-01"}),
+            ("messages.retention", {}),
+        ):
+            with pytest.raises(DeliveryError) as refused:
+                client.call(op, args, nexus)
+            assert refused.value.reason == "service-stopping", f"STOPPING_DID_NOT_REFUSE_{op}"
+        server.service.stopping.clear()
+
+        # Disabling both limits prevents future rolling deletion.
+        disabled = client.call(
+            "messages.retention", {"retain_days": None, "max_bytes": None}, nexus
+        )
+        assert disabled["retain_days"] is None and disabled["max_bytes"] is None
+        kept = client.prepare(nexus, sender, peer, "kept-when-disabled")
+        client.submit(kept)
+        backdate(kept.id, 60)
+        mono[0] += RETENTION_INTERVAL * 2
+        server.service.tick()
+        assert client.call("status", {"message_id": kept.id}, nexus)["message_id"] == kept.id
+
+
+def test_satellite_machine_storage_migration_outage_retry_bulk_terminal_and_admission_cap(
+    tmp_path, running_service
+):
+    import sqlite3
+    from contextlib import closing
+    from datetime import UTC, datetime, timedelta
+
+    host = Machine.create(tmp_path / "host")
+    satellite = Machine.create(tmp_path / "satellite")
+
+    # Simulate pre-v2 legacy satellite schema (no outbox receipts, no schema_version).
+    with closing(sqlite3.connect(satellite.path)) as db:
+        db.executescript(
+            """
+            DROP TABLE outbox_receipts;
+            DELETE FROM metadata WHERE key='schema_version';
+            """
+        )
+        db.commit()
+
+    with running_service(host) as host_srv, running_service(satellite) as sat_srv:
+        host_client = Client(host)
+        sat_client = Client(satellite)
+        nexus = host_client.call("nexus.create", {"name": "sat-bound"})["nexus_id"]
+        sat_client.call("nexus.join", {"url": host_srv.url, "nexus_id": nexus})
+        boss = coordinator(host_client, nexus, "boss")
+        peer = coordinator(host_client, nexus, "peer")
+
+        # Seed a worker, an unresolved outbox entry, an unresolved uncertain attempt,
+        # and bulk terminal attempts + accepted old outbox entries on the satellite.
+        worker_addr = Thread(satellite.machine_id, "claude", str(uuid4())).as_dict()
+        satellite.record_worker(
+            worker_addr, {"cwd": str(tmp_path)}, "native-1", "start-1", "created"
+        )
+
+        unresolved_env = host_client.prepare(nexus, boss, peer, "survives outage and restart")
+        # Exercise the deployed writer on upgraded state, including its positional insert.
+        with satellite.db(write=True) as db:
+            try:
+                db.execute(
+                    "INSERT OR IGNORE INTO outbox VALUES (?,?,?)",
+                    (unresolved_env.id, nexus, unresolved_env.canonical),
+                )
+            except sqlite3.OperationalError as exc:
+                pytest.fail(f"FALLBACK_OUTBOX_WRITE_REFUSED: {exc}")
+        accepted_env = host_client.prepare(nexus, boss, peer, "old accepted " + ("o" * 16000))
+        satellite.save_envelope(accepted_env.id, nexus, accepted_env.as_dict())
+        satellite.mark_outbox_accepted(accepted_env.id, accepted_env.sent_at)
+
+        uncertain_id = str(uuid4())
+        u_row = satellite.prepare_attempt(nexus, worker_addr, uncertain_id, "unresolved payload")
+        assert satellite.claim_attempt(u_row["key"])
+        satellite.finish_attempt(
+            u_row["key"],
+            {
+                "outcome": "uncertain",
+                "detail": "still unresolved",
+                "evidence": {
+                    "initial_result": {"outcome": "uncertain", "evidence": {"raw": "x" * 15000}},
+                    "harness": {
+                        "operation": "reconcile",
+                        "status": "uncertain",
+                        "dispatch": "possible",
+                        "observed_at": "2026-12-01T00:00:00Z",
+                        "data": {"junk": "y" * 15000},
+                    },
+                },
+            },
+        )
+        # 25 bulk terminal attempts (delivered / abandoned) with 12 KB payloads each.
+        for idx in range(25):
+            att = str(uuid4())
+            row = satellite.prepare_attempt(nexus, worker_addr, att, f"bulk-{idx}:" + ("p" * 12000))
+            if idx % 2 == 0:
+                assert satellite.claim_attempt(row["key"])
+                satellite.finish_attempt(
+                    row["key"], {"outcome": "delivered", "detail": "done", "evidence": {}}
+                )
+            else:
+                satellite.reconcile_attempt(nexus, worker_addr, att)
+
+        old_stamp = (
+            (datetime.now(UTC) - timedelta(days=45))
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z")
+        )
+        with satellite.db(write=True) as db:
+            db.execute("UPDATE attempts SET updated_at=? WHERE key<>?", (old_stamp, u_row["key"]))
+            db.execute(
+                "UPDATE outbox_receipts SET accepted_at=? WHERE id=?", (old_stamp, accepted_env.id)
+            )
+
+        # Re-run migration on legacy-shaped satellite DB (reset schema_version to test compaction).
+        with satellite.db(write=True) as db:
+            db.execute("DELETE FROM metadata WHERE key='schema_version'")
+        migrated = satellite.migrate()
+        assert migrated["migrated"] is True and migrated["compacted_attempt_rows"] == 1, (
+            "SATELLITE_MIGRATION_DID_NOT_COMPACT_ATTEMPT"
+        )
+
+        # Remote query from host to satellite reports exact counts and disk bytes.
+        before = host_client.call("machine.storage", {"machine_id": satellite.machine_id}, nexus)
+        assert (
+            before["machine_id"] == satellite.machine_id
+            and before["unresolved_outbox_count"] == 1
+            and before["unresolved_attempts_count"] == 1
+            and before["attempts_count"] == 26
+            and before["workers_count"] == 1
+            and before["retain_days"] == 30
+        ), "SATELLITE_STORAGE_COUNTS_WRONG"
+
+        # Purge disposable terminal records via remote machine.retention; physical bytes shrink
+        # while protected unresolved work, workers and identity survive intact.
+        swept = host_client.call(
+            "machine.retention",
+            {"machine_id": satellite.machine_id, "purge_now": True},
+            nexus,
+        )["last_sweep"]
+        assert (
+            swept["deleted_attempts"] == 25
+            and swept["deleted_outbox"] == 1
+            and swept["protected_attempts"] == 1
+            and swept["protected_outbox"] == 1
+            and swept["total_bytes"] < before["total_bytes"]
+        ), "SATELLITE_DISPOSABLE_CLEANUP_FAILED"
+
+        # Simulate restart: reopen satellite and verify protected work still retries/reconciles.
+        reopened = Machine.open(satellite.root)
+        assert reopened.machine_id == satellite.machine_id
+        assert len(reopened.workers()) == 1
+        assert (
+            reopened.attempt(nexus, worker_addr, uncertain_id)["result"]["outcome"] == "uncertain"
+        )
+        retried = Client(reopened).retry(unresolved_env.id)
+        assert retried["message_id"] == unresolved_env.id, "UNRESOLVED_OUTBOX_LOST_ACROSS_PURGE"
+
+        # Admission budget cap: when protected/unresolved state fills max_bytes, new admission
+        # refuses unavailable rather than silently dropping existing unresolved work.
+        tight_cap = sat_client.call("machine.storage", {})["total_bytes"]
+        sat_client.call("machine.retention", {"max_bytes": tight_cap})
+        new_env = host_client.prepare(nexus, boss, peer, "blocked by budget")
+        with pytest.raises(DeliveryError) as blocked_outbox:
+            satellite.save_envelope(new_env.id, nexus, new_env.as_dict())
+        assert blocked_outbox.value.reason == "unavailable", "ADMISSION_CAP_DID_NOT_REFUSE_OUTBOX"
+        with pytest.raises(DeliveryError) as blocked_attempt:
+            satellite.prepare_attempt(nexus, worker_addr, str(uuid4()), "blocked attempt")
+        assert blocked_attempt.value.reason == "unavailable", "ADMISSION_CAP_DID_NOT_REFUSE_ATTEMPT"
+        # Existing already-retained envelope retry still succeeds even at cap.
+        satellite.save_envelope(unresolved_env.id, nexus, unresolved_env.as_dict())
+        assert (
+            reopened.attempt(nexus, worker_addr, uncertain_id)["result"]["outcome"] == "uncertain"
+        )
+        assert sat_srv.url is not None
+        capped = reopened.purge_local(max_bytes=1)
+        usage = reopened.disk_usage()
+        assert (
+            capped["deleted_outbox"],
+            usage["outbox_count"],
+            usage["unresolved_outbox_count"],
+        ) == (1, 0, 0), "CAPACITY_LEFT_STALE_RECEIPTS"

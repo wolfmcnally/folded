@@ -9,14 +9,15 @@ import pydantic_core
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import StrictBool, ValidationError
+from pydantic import StrictBool, StrictInt, ValidationError
 
 from folded import contracts
 from folded.client import Client, RpcUnavailable
 from folded.event_protocol import CoordinatorEvents, event_capability
-from folded.model import DeliveryError, Envelope, canonical
+from folded.model import DeliveryError, Envelope, MessageTooLarge, canonical
 
-# One home for the meaning of each served input parameter. Tool-specific entries win.
+# One home for the meaning of each served input parameter (audit A2 in
+# briefs/mcp-tool-discovery-practices.md). Tool-specific entries win.
 PARAMETER_DESCRIPTIONS: dict[str, str] = {
     "nexus_id": (
         "The NexusID to act in; every messaging and session operation names one explicitly."
@@ -151,6 +152,12 @@ TOOL_PARAMETER_DESCRIPTIONS: dict[tuple[str, str], str] = {
     ("history", "to"): (
         "Whose received history to read: a handle, an exact address or a room selector."
     ),
+    ("message_limits", "to"): "Destination handle, exact address, or room selector. No adoption.",
+    ("message_limits", "topic"): "Optional topic to include when calculating the byte budget.",
+    (
+        "message_limits",
+        "attachments",
+    ): "The attachment metadata or inputs planned for prepare_message.",
     ("prepare_message", "topic"): "Optional slash-separated conversation topic.",
     ("session_list", "query"): (
         "Case-folded literal substring over handle, session ID and working directory."
@@ -192,6 +199,84 @@ TOOL_PARAMETER_DESCRIPTIONS: dict[tuple[str, str], str] = {
     ("guide", "machine_id"): (
         "Machine whose guide to read; omitted means the machine serving this call."
     ),
+    ("delete_messages", "before"): (
+        "Optional UTC date (YYYY-MM-DD, interpreted as UTC midnight) or ISO-8601 timestamp with "
+        "offset; permanently deletes messages accepted strictly before this cutoff."
+    ),
+    ("delete_messages", "max_bytes"): (
+        "Optional positive integer byte limit on nexus on-disk occupancy; applied after any "
+        "before cutoff by deleting oldest settled messages until at or below this limit."
+    ),
+    ("message_retention", "retain_days"): (
+        "Set maximum age from nexus acceptance (1..36500 days). Expired mail stops being "
+        "offered immediately and is reclaimed on daily sweeps. Omit to leave unchanged."
+    ),
+    ("message_retention", "max_bytes"): (
+        "Set rolling on-disk byte limit (1..1024^5); enforced after any age limit by deleting "
+        "oldest settled messages until at or below this limit. Omit to leave unchanged."
+    ),
+    ("message_retention", "clear_retain_days"): (
+        "Set true to remove only the rolling age limit while leaving max_bytes unchanged."
+    ),
+    ("message_retention", "clear_max_bytes"): (
+        "Set true to remove only the rolling disk-space limit while leaving retain_days unchanged."
+    ),
+    ("message_retention", "disable"): (
+        "Set true to disable both rolling age and disk-space limits. Cannot combine with other "
+        "retention parameters."
+    ),
+    ("prepare_message", "attachments"): (
+        "Optional list (up to 10, 2 MiB each, 8 MiB total) of attachment objects: either "
+        "{media_type, content_base64, filename?} or precomputed {media_type, size_bytes, sha256, "
+        "filename?}. Only digest metadata enters the immutable envelope."
+    ),
+    ("submit_message", "attachments"): (
+        "Required when the prepared envelope declares attachments: matching ordered list of "
+        "base64 strings or {content_base64} objects whose exact bytes match the envelope digests."
+    ),
+    ("list_attachments", "requester"): (
+        "Your participant handle or exact address; must be the sender, a message recipient, or "
+        "(for room posts) a current room subscriber."
+    ),
+    (
+        "get_attachment",
+        "index",
+    ): "Zero-based attachment position from the envelope or list_attachments.",
+    ("get_attachment", "requester"): (
+        "Your participant handle or exact address; must be the sender, a message recipient, or "
+        "(for room posts) a current room subscriber."
+    ),
+    ("reconcile_outbox", "apply_digest"): (
+        "Omit to preview. Supply the preview_digest to record exactly those acceptances, "
+        "making their local copies eligible for ordinary retention."
+    ),
+    ("machine_storage", "nexus_id"): (
+        "Optional NexusID whose machine routing to use when querying a remote machine_id."
+    ),
+    ("machine_retention", "nexus_id"): (
+        "Optional NexusID whose machine routing to use when configuring a remote machine_id."
+    ),
+    ("machine_retention", "retain_days"): (
+        "Set rolling age limit in days (1..36500, default 30) for disposable terminal attempts "
+        "and already-accepted outbox entries. Never expires machine identity, workers or "
+        "unresolved work."
+    ),
+    ("machine_retention", "max_bytes"): (
+        "Set rolling on-disk byte limit for machine.sqlite (1..1024^5). Enforced on disposable "
+        "records only; new admission refuses if protected/unresolved work fills the budget."
+    ),
+    ("machine_retention", "clear_retain_days"): (
+        "Set true to disable only the machine-local rolling age limit."
+    ),
+    ("machine_retention", "clear_max_bytes"): (
+        "Set true to disable only the machine-local rolling byte limit."
+    ),
+    ("machine_retention", "disable"): (
+        "Set true to disable both machine-local rolling age and byte limits."
+    ),
+    ("machine_retention", "purge_now"): (
+        "Set true to run an immediate cleanup pass of disposable machine.sqlite records now."
+    ),
 }
 
 
@@ -216,8 +301,12 @@ def success(value: dict[str, Any]) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=value)
 
 
-def refusal(reason: str, detail: str, may_have_sent: bool | None = None) -> CallToolResult:
+def refusal(
+    reason: str, detail: str, may_have_sent: bool | None = None, correction: dict | None = None
+) -> CallToolResult:
     value: dict[str, Any] = {"reason": reason, "detail": detail}
+    if correction is not None:
+        value["correction"] = correction
     if may_have_sent is not None:
         value["may_have_sent"] = may_have_sent
     return CallToolResult(
@@ -229,7 +318,9 @@ def refusal(reason: str, detail: str, may_have_sent: bool | None = None) -> Call
 
 def refused(exc: DeliveryError) -> CallToolResult:
     sent = exc.may_have_sent if isinstance(exc, RpcUnavailable) else None
-    return refusal(exc.reason, exc.detail, sent)
+    return refusal(
+        exc.reason, exc.detail, sent, exc.correction if isinstance(exc, MessageTooLarge) else None
+    )
 
 
 class FoldedSpace(MCPServer):
@@ -280,14 +371,20 @@ def create_mcp(client: Client) -> MCPServer:
             "while trace, history and discovery never revive and a snapshot needs a running "
             "session. A pending or refused delivery describes that attempt, never proof that "
             "the session cannot be revived. "
+            "Call message_limits before drafting long messages. On message-too-large, shorten "
+            "the text or attach the full content before preparing again. "
             "To deliver work: find the session (discover_sessions for native sessions on a "
             "machine, participants for handles), address it exactly, prepare_message once, "
             "submit_message the retained envelope (resubmit that same envelope on retry), then "
             "read delivery_status; pending or uncertain means wait or reconcile, never prepare "
-            "a new message. To diagnose a session: session_trace first, session_snapshot only "
-            "while it is running. Call guide for the full procedures, refusal meanings and "
-            "limits; tool text cached by a long-lived client can predate the running release, "
-            "and guide always returns the current text. Actors are trusted."
+            "a new message. Send screenshots, images and other files as actual Folded attachments "
+            "(prepare_message and submit_message attachments, retrieved via list_attachments and "
+            "get_attachment), never bare local filesystem paths; never assume a receiver can read "
+            "the sender's filesystem, even when machines appear shared, and report the limitation "
+            "if attachment transfer is unavailable. To diagnose a session: session_trace first, "
+            "session_snapshot only while it is running. Call guide for the full procedures, "
+            "refusal meanings and limits; tool text cached by a long-lived client can predate the "
+            "running release, and guide always returns the current text. Actors are trusted."
         ),
     )
     read = ToolAnnotations(
@@ -360,6 +457,82 @@ def create_mcp(client: Client) -> MCPServer:
     async def evolve_nexus() -> Annotated[CallToolResult, contracts.EvolveResult]:
         """Report the future schema/protocol evolution stub; performs no upgrade or migration."""
         return await invoke("nexus.evolve")
+
+    @server.tool(annotations=read)
+    async def nexus_storage(
+        nexus_id: str,
+    ) -> Annotated[CallToolResult, contracts.NexusStorageResult]:
+        """Report current on-disk SQLite storage occupancy (db, wal, shm, total_bytes, page stats,
+        message_count, attachment_count, attachment_bytes, and effective limits) for one nexus.
+        """
+        return await invoke("nexus.storage", {}, nexus_id)
+
+    @server.tool(annotations=idem)
+    async def reconcile_outbox(
+        nexus_id: str,
+        apply_digest: str | None = None,
+    ) -> Annotated[CallToolResult, contracts.OutboxReconciliationResult]:
+        """Preview missing receipts on this machine for one nexus. Only exact host matches
+        can be recorded. No send, retry or purge. Unknown pre-tracking rows and newer saves
+        awaiting confirmation stay protected. Neither count proves delivery status.
+        """
+        return await invoke(
+            "machine.reconcile", _present(nexus_id=nexus_id, apply_digest=apply_digest)
+        )
+
+    @server.tool(annotations=read)
+    async def machine_storage(
+        nexus_id: str | None = None,
+        machine_id: str | None = None,
+    ) -> Annotated[CallToolResult, contracts.MachineStorageResult]:
+        """Report local machine.sqlite storage occupancy (db, wal, shm, total_bytes, outbox and
+        attempt totals vs protected unresolved counts, workers, effective limits, and managed
+        daemon log usage when enabled) for this machine or a remote joined machine via nexus_id.
+        """
+        return await invoke("machine.storage", _present(machine_id=machine_id), nexus_id)
+
+    @server.tool(annotations=cancel)
+    async def machine_retention(
+        nexus_id: str | None = None,
+        machine_id: str | None = None,
+        retain_days: StrictInt | None = None,
+        max_bytes: StrictInt | None = None,
+        clear_retain_days: StrictBool = False,
+        clear_max_bytes: StrictBool = False,
+        disable: StrictBool = False,
+        purge_now: StrictBool = False,
+    ) -> Annotated[CallToolResult, contracts.MachineRetentionResult]:
+        """Read, configure, disable, or run rolling retention for disposable local machine.sqlite
+        records (terminal attempts and already-accepted outbox entries; defaults to 30 days).
+        Never deletes machine identity, workers or unresolved work; when max_bytes is set and
+        unresolved work fills the budget, new local admission refuses rather than dropping work.
+        """
+        if disable and (
+            retain_days is not None or max_bytes is not None or clear_retain_days or clear_max_bytes
+        ):
+            return refusal(
+                "invalid-request", "Pass disable alone without other retention parameters"
+            )
+        if retain_days is not None and clear_retain_days:
+            return refusal("invalid-request", "Pass retain_days or clear_retain_days, not both")
+        if max_bytes is not None and clear_max_bytes:
+            return refusal("invalid-request", "Pass max_bytes or clear_max_bytes, not both")
+        payload: dict[str, Any] = _present(machine_id=machine_id)
+        if disable:
+            payload["retain_days"] = None
+            payload["max_bytes"] = None
+        else:
+            if retain_days is not None:
+                payload["retain_days"] = retain_days
+            elif clear_retain_days:
+                payload["retain_days"] = None
+            if max_bytes is not None:
+                payload["max_bytes"] = max_bytes
+            elif clear_max_bytes:
+                payload["max_bytes"] = None
+        if purge_now:
+            payload["purge_now"] = True
+        return await invoke("machine.retention", payload, nexus_id)
 
     @server.tool(annotations=write)
     async def create_coordinator(
@@ -870,6 +1043,23 @@ def create_mcp(client: Client) -> MCPServer:
         """
         return await invoke("rename", {"address": address, "handle": handle}, nexus_id)
 
+    @server.tool(annotations=read)
+    async def message_limits(
+        nexus_id: str,
+        sender: dict[str, str] | str,
+        to: dict[str, str] | str,
+        topic: str | None = None,
+        reply_to: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> Annotated[CallToolResult, contracts.MessageLimitsResult]:
+        """Check Folded and verified destination UTF-8 budgets before composing. No send or
+        session revival. Unknown destination limits stay explicit. Include planned metadata."""
+        return await invoke(
+            "message.limits",
+            _present(sender=sender, to=to, topic=topic, reply_to=reply_to, attachments=attachments),
+            nexus_id,
+        )
+
     @server.tool(annotations=prepare)
     async def prepare_message(
         nexus_id: str,
@@ -878,14 +1068,21 @@ def create_mcp(client: Client) -> MCPServer:
         body: str,
         topic: str | None = None,
         reply_to: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> Annotated[CallToolResult, contracts.PreparedResult]:
         """Prepare without sending. Submit the returned envelope verbatim, retaining it for every
-        retry.
+        retry. Send screenshots, images and other files as actual Folded attachments (up to 10
+        files, 2 MiB each, 8 MiB total) rather than bare local filesystem paths; never assume a
+        receiver has access to your filesystem even when machines appear shared, and report the
+        limitation if attachment transfer is unavailable. Only digest metadata enters the
+        envelope; supply matching binary bytes on submit_message. Use message_limits before
+        drafting long text. A message-too-large correction gives actual and allowed UTF-8 bytes.
         """
         try:
-            value = await asyncio.to_thread(
-                client.prepare, nexus_id, sender, to, body, topic=topic, reply_to=reply_to
-            )
+            options: dict[str, Any] = {"topic": topic, "reply_to": reply_to}
+            if attachments is not None:
+                options["attachments"] = attachments
+            value = await asyncio.to_thread(client.prepare, nexus_id, sender, to, body, **options)
             return success({"message_id": value.id, "envelope": value.as_dict()})
         except DeliveryError as exc:
             return refused(exc)
@@ -903,10 +1100,15 @@ def create_mcp(client: Client) -> MCPServer:
 
     @server.tool(annotations=idem)
     async def submit_message(
-        nexus_id: str, envelope: dict[str, Any]
+        nexus_id: str,
+        envelope: dict[str, Any],
+        attachments: list[dict[str, Any] | str] | None = None,
     ) -> Annotated[CallToolResult, contracts.StatusResult]:
-        """Accept the exact prepared envelope. Repeating this call cannot create another logical
-        message. Delivery to a session that exists revives it through Harness if necessary.
+        """Accept the exact prepared envelope and any declared binary attachments (never send a
+        bare local path in place of an attachment). Repeating this call cannot create another
+        logical message or duplicate attachment blobs. Delivery to a session that exists revives
+        it through Harness if necessary; raw blob bytes are never injected into native steering
+        text, so receivers fetch files explicitly with list_attachments and get_attachment.
         """
         try:
             value = Envelope.from_dict(envelope)
@@ -914,9 +1116,38 @@ def create_mcp(client: Client) -> MCPServer:
                 raise DeliveryError(
                     "foreign-nexus", "Prepared envelope belongs to a different NexusID"
                 )
-            return success(await asyncio.to_thread(client.submit, value))
+            return success(await asyncio.to_thread(client.submit, value, attachments))
         except DeliveryError as exc:
             return refused(exc)
+
+    @server.tool(annotations=read)
+    async def list_attachments(
+        nexus_id: str,
+        message_id: str,
+        requester: dict[str, str] | str,
+    ) -> Annotated[CallToolResult, contracts.AttachmentListResult]:
+        """Query attachment metadata (index, media_type, filename, size_bytes, sha256) for one
+        message without loading any raw binary BLOB bytes. Requires authorized requester.
+        """
+        return await invoke(
+            "attachment.list", {"message_id": message_id, "requester": requester}, nexus_id
+        )
+
+    @server.tool(annotations=read)
+    async def get_attachment(
+        nexus_id: str,
+        message_id: str,
+        index: StrictInt,
+        requester: dict[str, str] | str,
+    ) -> Annotated[CallToolResult, contracts.AttachmentResult]:
+        """Explicitly retrieve one binary attachment's exact bytes (base64) and media_type after
+        verifying recipient/sender authorization and stored SHA-256 digest integrity.
+        """
+        return await invoke(
+            "attachment.get",
+            {"message_id": message_id, "index": index, "requester": requester},
+            nexus_id,
+        )
 
     @server.tool(annotations=read)
     async def delivery_status(
@@ -935,6 +1166,62 @@ def create_mcp(client: Client) -> MCPServer:
         input.
         """
         return await invoke("withdraw", {"message_id": message_id}, nexus_id)
+
+    @server.tool(annotations=cancel)
+    async def delete_messages(
+        nexus_id: str,
+        before: str | None = None,
+        max_bytes: StrictInt | None = None,
+    ) -> Annotated[CallToolResult, contracts.DeletedMessagesResult]:
+        """Permanently delete messages from this nexus's store (not withdrawal), along with their
+        deliveries and evidence, and reclaim SQLite disk space. Specify before (UTC date or
+        offset-aware timestamp), max_bytes (on-disk byte limit), or both (before runs first, then
+        oldest settled messages down to max_bytes). Age deletion skips in-flight deliveries.
+        Space pressure also protects pending and uncertain copies. An unmet cap returns
+        target_reached=false and unreached_reason. Backups and native transcripts are untouched.
+        """
+        return await invoke(
+            "messages.delete", _present(before=before, max_bytes=max_bytes), nexus_id
+        )
+
+    @server.tool(annotations=cancel)
+    async def message_retention(
+        nexus_id: str,
+        retain_days: StrictInt | None = None,
+        max_bytes: StrictInt | None = None,
+        clear_retain_days: StrictBool = False,
+        clear_max_bytes: StrictBool = False,
+        disable: StrictBool = False,
+    ) -> Annotated[CallToolResult, contracts.MessageRetentionResult]:
+        """Read, configure, or disable daily rolling permanent deletion for this nexus. With no
+        options, returns the current policy and most recent sweep outcome. Defaults are 30 days
+        from nexus acceptance and 2,000,000,000 bytes. Delivery stops at expiry. Daily sweeps
+        remove expired messages first, then the oldest settled messages to meet the byte target.
+        Active sends finish before removal. System backups and native transcripts are untouched.
+        """
+        if disable and (
+            retain_days is not None or max_bytes is not None or clear_retain_days or clear_max_bytes
+        ):
+            return refusal(
+                "invalid-request", "Pass disable alone without other retention parameters"
+            )
+        if retain_days is not None and clear_retain_days:
+            return refusal("invalid-request", "Pass retain_days or clear_retain_days, not both")
+        if max_bytes is not None and clear_max_bytes:
+            return refusal("invalid-request", "Pass max_bytes or clear_max_bytes, not both")
+        if disable:
+            payload: dict[str, Any] = {"retain_days": None, "max_bytes": None}
+        else:
+            payload = {}
+            if retain_days is not None:
+                payload["retain_days"] = retain_days
+            elif clear_retain_days:
+                payload["retain_days"] = None
+            if max_bytes is not None:
+                payload["max_bytes"] = max_bytes
+            elif clear_max_bytes:
+                payload["max_bytes"] = None
+        return await invoke("messages.retention", payload, nexus_id)
 
     @server.tool(annotations=read)
     async def inbox(

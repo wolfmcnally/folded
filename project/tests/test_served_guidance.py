@@ -35,9 +35,9 @@ def test_every_served_parameter_is_described_and_otherwise_unchanged(tmp_path):
                 parameter,
             )
     assert (
-        len(tools) == 44
-        and sum(len(t.input_schema.get("properties", {})) for t in tools.values()) == 182
-    )
+        len(tools) == 53
+        and sum(len(t.input_schema.get("properties", {})) for t in tools.values()) == 219
+    ), "MESSAGE_LIMITS_PARAMETER_COUNT"
 
 
 def test_instructions_name_the_workflow_and_the_guide_within_the_client_limit(tmp_path):
@@ -55,6 +55,9 @@ def test_instructions_name_the_workflow_and_the_guide_within_the_client_limit(tm
             "session_trace first",
         )
     ), "INSTRUCTIONS_DO_NOT_NAME_THE_WORKFLOW"
+    assert "bare local filesystem paths" in text and "get_attachment" in text, (
+        "INSTRUCTIONS_MISSING_ATTACHMENT_GUIDANCE"
+    )
     assert len(text) <= 4096, "INSTRUCTIONS_EXCEED_CLIENT_TRUNCATION_LIMIT"
 
 

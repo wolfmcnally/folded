@@ -139,12 +139,10 @@ def run_demo(*, interactive: bool = False) -> dict:
             client = Client(machine)
             nexus = client.call("nexus.create", {"name": "walkthrough"})["nexus_id"]
             second = client.call("nexus.create", {"name": "other-domain"})["nexus_id"]
-            first = client.call("coordinator.create", {"handle": "lead"}, nexus)["address"]
+            first = client.call("coordinator.create", {"handle": "clu"}, nexus)["address"]
             other = client.call("coordinator.create", {"handle": "other"}, nexus)["address"]
             separate = client.call(
-                "coordinator.create",
-                {"handle": "lead", "endpoint_id": first["endpoint_id"]},
-                second,
+                "coordinator.create", {"handle": "clu", "endpoint_id": first["endpoint_id"]}, second
             )["address"]
             prepared = client.prepare(nexus, first, other, "Please report progress here.")
             accepted = client.submit(prepared)

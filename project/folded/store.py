@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sqlite3
@@ -9,15 +10,19 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from folded.model import (
+    DEFAULT_NEXUS_MAX_BYTES,
+    DEFAULT_RETENTION_DAYS,
     Address,
     Coordinator,
     DeliveryError,
     Envelope,
+    MessageTooLarge,
     State,
     Thread,
     _Bounce,
@@ -25,8 +30,17 @@ from folded.model import (
     _Room,
     address,
     canonical,
+    compact_observation,
+    cutoff_timestamp,
+    decode_attachment_bytes,
     identifier,
+    matches_envelope,
+    message_hash,
     name,
+    normalize_attachment_refs,
+    retention_bytes_value,
+    retention_cutoff,
+    retention_days_value,
     timestamp,
     utc_now,
 )
@@ -35,9 +49,7 @@ from folded.model import (
 )
 
 APPLICATION_ID = 0x464F4C32
-TRANSPORT_LIMIT_REASON = (
-    "Envelope exceeds native transport byte limit; pending until withdrawn or supported"
-)
+TRANSPORT_LIMIT_REASON = "Envelope exceeds native transport byte limit"
 SCHEMA = (
     "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     """CREATE TABLE endpoints (address TEXT PRIMARY KEY, handle TEXT NOT NULL UNIQUE,
@@ -54,14 +66,66 @@ SCHEMA = (
        updated_at TEXT NOT NULL, bounce_id TEXT, PRIMARY KEY(message_id,recipient))""",
     """CREATE TABLE evidence (sequence INTEGER PRIMARY KEY, message_id TEXT NOT NULL,
        recipient TEXT NOT NULL, observed_at TEXT NOT NULL, observation TEXT NOT NULL)""",
+    """CREATE TABLE attachments (attachment_id TEXT PRIMARY KEY,
+       message_id TEXT NOT NULL REFERENCES messages(id), position INTEGER NOT NULL,
+       media_type TEXT NOT NULL, filename TEXT, size_bytes INTEGER NOT NULL,
+       sha256 TEXT NOT NULL, data BLOB NOT NULL, UNIQUE(message_id,position))""",
     "CREATE INDEX delivery_ready ON deliveries(recipient,state)",
     "CREATE INDEX delivery_attempt ON deliveries(attempt) WHERE attempt IS NOT NULL",
     "CREATE INDEX evidence_copy ON evidence(message_id,recipient,sequence)",
+    "CREATE INDEX attachment_message ON attachments(message_id,position)",
     "CREATE INDEX message_room_order ON messages(room_id,sent_at,id) WHERE room_id IS NOT NULL",
     "CREATE INDEX message_room_topic ON messages(room_id,topic) "
     "WHERE room_id IS NOT NULL AND topic IS NOT NULL",
     "CREATE INDEX message_sender ON messages(sender)",
+    "CREATE INDEX message_accepted_at ON messages(accepted_at)",
 )
+
+
+_UNSET = object()
+SPACE_PURGE_BATCH_LIMIT = 2000
+STORE_SCHEMA_VERSION = 2
+
+
+def sqlite_file_sizes(path: Path) -> tuple[int, int, int]:
+    """Return exact on-disk (db_bytes, wal_bytes, shm_bytes) for one SQLite database."""
+
+    def size(candidate: Path) -> int:
+        try:
+            return candidate.stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    base = str(path)
+    return size(path), size(Path(base + "-wal")), size(Path(base + "-shm"))
+
+
+def sqlite_reclaim(path: Path) -> bool:
+    """Compact freelist pages and truncate the WAL so filesystem occupancy shrinks.
+    Returns False without throwing when a concurrent reader/writer blocks reclamation."""
+    db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0.2, isolation_level=None)
+    try:
+        pre = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if pre is None or pre[0] != 0:
+            return False
+        db.execute("VACUUM")
+        post = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        return post is not None and post[0] == 0
+    except sqlite3.OperationalError as exc:
+        if exc.sqlite_errorcode in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            return False
+        raise
+    finally:
+        db.close()
+
+
+def parse_retention_setting(raw: str | None, default: int | None, validator: Any) -> int | None:
+    """Decode one metadata retention setting: absent uses shipped default, 'none' disables."""
+    if raw is None:
+        return default
+    if raw == "none":
+        return None
+    return validator(int(raw))
 
 
 def _key(value: Any) -> str:
@@ -104,7 +168,11 @@ class Store:
                 db.execute(f"PRAGMA application_id={APPLICATION_ID}")
                 db.executemany(
                     "INSERT INTO metadata VALUES (?,?)",
-                    (("nexus_id", nexus_id), ("name", normalized)),
+                    (
+                        ("nexus_id", nexus_id),
+                        ("name", normalized),
+                        ("schema_version", str(STORE_SCHEMA_VERSION)),
+                    ),
                 )
             # Publish a complete database without replacing a target created concurrently.
             os.link(temporary, path)
@@ -165,12 +233,213 @@ class Store:
 
     def info(self) -> dict[str, str]:
         with self._db() as db:
-            return dict(db.execute("SELECT key,value FROM metadata"))
+            return dict(
+                db.execute("SELECT key,value FROM metadata WHERE key IN ('nexus_id','name')")
+            )
 
     def rename_nexus(self, display_name: str) -> dict[str, str]:
         with self._db(write=True) as db:
             db.execute("UPDATE metadata SET value=? WHERE key='name'", (name(display_name),))
-            return dict(db.execute("SELECT key,value FROM metadata"))
+            return dict(
+                db.execute("SELECT key,value FROM metadata WHERE key IN ('nexus_id','name')")
+            )
+
+    def _file_sizes(self) -> tuple[int, int, int]:
+        return sqlite_file_sizes(self.path)
+
+    def _reclaim(self) -> bool:
+        return sqlite_reclaim(self.path)
+
+    def disk_usage(self) -> dict[str, Any]:
+        """Explicit on-disk nexus storage occupancy plus SQLite page and attachment statistics."""
+        with self._db() as db:
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
+            page_count = db.execute("PRAGMA page_count").fetchone()[0]
+            freelist_count = db.execute("PRAGMA freelist_count").fetchone()[0]
+            message_count = db.execute("SELECT count(*) FROM messages").fetchone()[0]
+            has_attachments = (
+                db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'"
+                ).fetchone()
+                is not None
+            )
+            if has_attachments:
+                att_row = db.execute(
+                    "SELECT count(*), coalesce(sum(size_bytes), 0) FROM attachments"
+                ).fetchone()
+                attachment_count, attachment_bytes = att_row[0], att_row[1]
+            else:
+                attachment_count, attachment_bytes = 0, 0
+        retain_days, max_bytes = self.retention_policy()
+        db_bytes, wal_bytes, shm_bytes = self._file_sizes()
+        return {
+            "nexus_id": self.nexus_id,
+            "total_bytes": db_bytes + wal_bytes + shm_bytes,
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "shm_bytes": shm_bytes,
+            "page_bytes": page_count * page_size,
+            "free_bytes": freelist_count * page_size,
+            "message_count": message_count,
+            "attachment_count": attachment_count,
+            "attachment_bytes": attachment_bytes,
+            "retain_days": retain_days,
+            "max_bytes": max_bytes,
+        }
+
+    def retention_policy(self) -> tuple[int | None, int | None]:
+        with self._db() as db:
+            return self._retention_policy(db)
+
+    @staticmethod
+    def _retention_policy(db: sqlite3.Connection) -> tuple[int | None, int | None]:
+        rows = dict(
+            db.execute(
+                "SELECT key,value FROM metadata WHERE key IN "
+                "('retention_days','retention_max_bytes')"
+            )
+        )
+        try:
+            days = parse_retention_setting(
+                rows.get("retention_days"), DEFAULT_RETENTION_DAYS, retention_days_value
+            )
+        except (ValueError, DeliveryError) as exc:
+            raise DeliveryError("not-initialized", "Invalid stored retention_days setting") from exc
+        try:
+            max_bytes = parse_retention_setting(
+                rows.get("retention_max_bytes"), DEFAULT_NEXUS_MAX_BYTES, retention_bytes_value
+            )
+        except (ValueError, DeliveryError) as exc:
+            raise DeliveryError(
+                "not-initialized", "Invalid stored retention_max_bytes setting"
+            ) from exc
+        return days, max_bytes
+
+    def _delivery_cutoff(self, db: sqlite3.Connection) -> str:
+        # Compare canonical UTC acceptance timestamps in the same transaction as admission.
+        days, _ = self._retention_policy(db)
+        return retention_cutoff(days, datetime.now(UTC)) or ""
+
+    def retention(self) -> dict[str, Any]:
+        days, max_bytes = self.retention_policy()
+        return {"nexus_id": self.nexus_id, "retain_days": days, "max_bytes": max_bytes}
+
+    def set_retention(
+        self, *, retain_days: Any = _UNSET, max_bytes: Any = _UNSET
+    ) -> dict[str, Any]:
+        updates: list[tuple[str, int | None]] = []
+        if retain_days is not _UNSET:
+            updates.append(("retention_days", retention_days_value(retain_days)))
+        if max_bytes is not _UNSET:
+            updates.append(("retention_max_bytes", retention_bytes_value(max_bytes)))
+        if updates:
+            with self._db(write=True) as db:
+                for key, value in updates:
+                    encoded = "none" if value is None else str(value)
+                    db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", (key, encoded))
+        return self.retention()
+
+    def migrate(
+        self, *, now: datetime | None = None, apply_retention: bool = False
+    ) -> dict[str, Any]:
+        """Restart-safe schema upgrade, legacy evidence compaction/dedup and optional retention
+        cleanup with physical SQLite reclamation."""
+        bytes_before = sum(self._file_sizes())
+        compacted_rows = 0
+        deduped_rows = 0
+        schema_changed = False
+        with self._db() as db:
+            ver_row = db.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()
+            already_v2 = ver_row is not None and ver_row[0] == str(STORE_SCHEMA_VERSION)
+        if not already_v2:
+            with self._db(write=True) as db:
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS attachments (attachment_id TEXT PRIMARY KEY,
+                       message_id TEXT NOT NULL REFERENCES messages(id), position INTEGER NOT NULL,
+                       media_type TEXT NOT NULL, filename TEXT, size_bytes INTEGER NOT NULL,
+                       sha256 TEXT NOT NULL, data BLOB NOT NULL, UNIQUE(message_id,position))"""
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS attachment_message "
+                    "ON attachments(message_id,position)"
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS message_accepted_at ON messages(accepted_at)"
+                )
+                seen: dict[tuple[str, str], set[str]] = {}
+                last_pending: dict[tuple[str, str], dict[str, Any]] = {}
+                to_delete: list[int] = []
+                to_update: list[tuple[str, int]] = []
+                for row in db.execute(
+                    "SELECT sequence, message_id, recipient, observation "
+                    "FROM evidence ORDER BY message_id, recipient, sequence"
+                ):
+                    pair = (row["message_id"], row["recipient"])
+                    raw_text = row["observation"]
+                    try:
+                        parsed = json.loads(raw_text)
+                    except ValueError:
+                        continue
+                    if not isinstance(parsed, dict):
+                        continue
+                    compact_obj = compact_observation(parsed)
+                    compact_text = canonical(compact_obj)
+                    bucket = seen.setdefault(pair, set())
+                    is_dup_exact = compact_text in bucket
+                    is_dup_pending = False
+                    if not is_dup_exact and compact_obj.get("outcome") == "pending":
+                        keyed = {k: v for k, v in compact_obj.items() if k != "attempt"}
+                        if last_pending.get(pair) == keyed:
+                            is_dup_pending = True
+                        else:
+                            last_pending[pair] = keyed
+                    else:
+                        last_pending.pop(pair, None)
+                    if is_dup_exact or is_dup_pending:
+                        to_delete.append(row["sequence"])
+                    else:
+                        bucket.add(compact_text)
+                        if compact_text != raw_text:
+                            to_update.append((compact_text, row["sequence"]))
+                if to_update:
+                    db.executemany("UPDATE evidence SET observation=? WHERE sequence=?", to_update)
+                    compacted_rows = len(to_update)
+                for start in range(0, len(to_delete), 500):
+                    chunk = to_delete[start : start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    deduped_rows += db.execute(
+                        f"DELETE FROM evidence WHERE sequence IN ({placeholders})", chunk
+                    ).rowcount
+                db.execute(
+                    "INSERT OR REPLACE INTO metadata VALUES ('schema_version', ?)",
+                    (str(STORE_SCHEMA_VERSION),),
+                )
+                schema_changed = True
+        reclaim_ok = True
+        if schema_changed or compacted_rows or deduped_rows:
+            reclaim_ok = self._reclaim()
+        purge: dict[str, Any] | None = None
+        if apply_retention:
+            days, max_bytes = self.retention_policy()
+            if days is not None or max_bytes is not None:
+                before = retention_cutoff(days, now or datetime.now(UTC))
+                purge = self.purge_messages(before=before, max_bytes=max_bytes)
+        bytes_after = sum(self._file_sizes())
+        return {
+            "nexus_id": self.nexus_id,
+            "schema_version": STORE_SCHEMA_VERSION,
+            "migrated": schema_changed,
+            "compacted_evidence_rows": compacted_rows,
+            "deduped_evidence_rows": deduped_rows,
+            "deleted_messages": purge["deleted_messages"] if purge else 0,
+            "deleted_attachments": purge["deleted_attachments"] if purge else 0,
+            "skipped_in_flight": purge["skipped_in_flight"] if purge else 0,
+            "reclamation_busy": (not reclaim_ok)
+            or (purge is not None and purge["unreached_reason"] == "reclamation-busy"),
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "reclaimed_bytes": max(0, bytes_before - bytes_after),
+        }
 
     @staticmethod
     def _endpoint(
@@ -504,11 +773,18 @@ class Store:
         reply_to: str | None = None,
         nonce: str | None = None,
         sent_at: str | None = None,
+        attachments: list[Any] | tuple[Any, ...] | None = None,
+        preview: bool = False,
     ) -> Envelope:
+        refs = normalize_attachment_refs(attachments)
         with self._db() as db:
             origin = self._endpoint(db, sender, "unknown-sender")
             self._require_eligible(origin)
-            target = self._resolve_destination(db, to)
+            # An exact session needs no adoption or native wake to measure its framing.
+            if preview and isinstance(to, dict) and "session_id" in to:
+                target = address(to)
+            else:
+                target = self._resolve_destination(db, to)
             # Resolve once; subsequent acceptance and retries name this exact destination.
             return Envelope.new(
                 self.nexus_id,
@@ -519,6 +795,7 @@ class Store:
                 reply_to=reply_to,
                 nonce=nonce,
                 sent_at=sent_at,
+                attachments=refs,
             )
 
     def _insert(
@@ -526,18 +803,37 @@ class Store:
     ) -> None:
         accepted = utc_now()
         room_id = envelope.to.room_id if isinstance(envelope.to, _Room) else None
-        db.execute(
-            "INSERT INTO messages VALUES (?,?,?,?,?,?,?)",
-            (
-                envelope.id,
-                envelope.canonical,
-                _key(envelope.sender),
-                room_id,
-                envelope.sent_at,
-                accepted,
-                envelope.topic,
-            ),
-        )
+        floor = db.execute("SELECT value FROM metadata WHERE key='message_rowid_floor'").fetchone()
+        if floor is not None:
+            current_max = db.execute("SELECT coalesce(max(rowid),0) FROM messages").fetchone()[0]
+            next_rowid = max(int(floor[0]), current_max) + 1
+            db.execute(
+                "INSERT INTO messages(rowid,id,envelope,sender,room_id,sent_at,accepted_at,topic) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    next_rowid,
+                    envelope.id,
+                    envelope.canonical,
+                    _key(envelope.sender),
+                    room_id,
+                    envelope.sent_at,
+                    accepted,
+                    envelope.topic,
+                ),
+            )
+        else:
+            db.execute(
+                "INSERT INTO messages VALUES (?,?,?,?,?,?,?)",
+                (
+                    envelope.id,
+                    envelope.canonical,
+                    _key(envelope.sender),
+                    room_id,
+                    envelope.sent_at,
+                    accepted,
+                    envelope.topic,
+                ),
+            )
         for endpoint in recipients:
             eligible = self._eligible(endpoint)
             state = State.PENDING if eligible else State.UNMANAGED
@@ -555,7 +851,12 @@ class Store:
             )
 
     def accept(
-        self, envelope: Envelope | dict[str, Any], message_id: str | None = None
+        self,
+        envelope: Envelope | dict[str, Any],
+        message_id: str | None = None,
+        attachments: list[Any] | None = None,
+        *,
+        size_error: MessageTooLarge | None = None,
     ) -> dict[str, Any]:
         envelope = Envelope.from_dict(envelope) if isinstance(envelope, dict) else envelope
         if not isinstance(envelope, Envelope):
@@ -566,6 +867,30 @@ class Store:
             raise DeliveryError("id-mismatch", "Supplied ID does not match the canonical envelope")
         if isinstance(envelope.sender, _Nexus):
             raise DeliveryError("invalid-envelope", "Transport bounces are created by the nexus")
+        decoded_blobs: list[bytes] | None = None
+        if attachments is not None:
+            if not isinstance(attachments, list):
+                raise DeliveryError("invalid-request", "attachments must be a list")
+            if envelope.attachments is None:
+                if attachments:
+                    raise DeliveryError(
+                        "integrity-conflict", "Unexpected attachment bytes for a text-only envelope"
+                    )
+            else:
+                if len(attachments) != len(envelope.attachments):
+                    raise DeliveryError(
+                        "integrity-conflict",
+                        "Attachment count does not match the prepared envelope",
+                    )
+                decoded_blobs = []
+                for ref, item in zip(envelope.attachments, attachments, strict=True):
+                    raw = decode_attachment_bytes(item)
+                    if len(raw) != ref.size_bytes or sha256(raw).hexdigest() != ref.sha256:
+                        raise DeliveryError(
+                            "integrity-conflict",
+                            "Attachment bytes do not match the envelope digest",
+                        )
+                    decoded_blobs.append(raw)
         with self._db(write=True) as db:
             previous = db.execute(
                 "SELECT envelope FROM messages WHERE id=?", (envelope.id,)
@@ -576,6 +901,14 @@ class Store:
                         "integrity-conflict", "One hash identifies different canonical bytes"
                     )
             else:
+                # Repeated acceptance of an existing hash survives subsequent limit changes.
+                if size_error is not None:
+                    raise size_error
+                if envelope.attachments is not None and decoded_blobs is None:
+                    raise DeliveryError(
+                        "invalid-request",
+                        "Envelope declares attachments; supply matching attachment bytes on submit",
+                    )
                 sender = self._endpoint(db, envelope.sender, "unknown-sender")
                 self._require_eligible(sender)
                 if isinstance(envelope.to, _Room):
@@ -593,7 +926,131 @@ class Store:
                     self._require_eligible(recipient)
                     recipients = [recipient]
                 self._insert(db, envelope, recipients)
+                if envelope.attachments is not None and decoded_blobs is not None:
+                    for pos, (ref, raw) in enumerate(
+                        zip(envelope.attachments, decoded_blobs, strict=True)
+                    ):
+                        db.execute(
+                            "INSERT INTO attachments VALUES (?,?,?,?,?,?,?,?)",
+                            (
+                                f"{envelope.id}-{pos}",
+                                envelope.id,
+                                pos,
+                                ref.media_type,
+                                ref.filename,
+                                ref.size_bytes,
+                                ref.sha256,
+                                sqlite3.Binary(raw),
+                            ),
+                        )
             return self._status(db, envelope.id)
+
+    def _authorize_message_access(
+        self, db: sqlite3.Connection, message: sqlite3.Row, requester: Any
+    ) -> None:
+        key = self._endpoint(db, requester, "unknown-destination")["address"]
+        if key == message["sender"]:
+            return
+        if (
+            db.execute(
+                "SELECT 1 FROM deliveries WHERE message_id=? AND recipient=?",
+                (message["id"], key),
+            ).fetchone()
+            is not None
+        ):
+            return
+        if (
+            message["room_id"] is not None
+            and db.execute(
+                "SELECT 1 FROM subscriptions WHERE room_id=? AND address=?",
+                (message["room_id"], key),
+            ).fetchone()
+            is not None
+        ):
+            return
+        raise DeliveryError(
+            "unknown-destination",
+            "Requester is not authorized to access attachments for this message",
+        )
+
+    def list_attachments(self, message_id: str, requester: Any) -> dict[str, Any]:
+        """Return attachment metadata for one message without loading any BLOB bytes."""
+        with self._db() as db:
+            message = self._message(db, message_id)
+            self._authorize_message_access(db, message, requester)
+            has_attachments = (
+                db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'"
+                ).fetchone()
+                is not None
+            )
+            rows = (
+                db.execute(
+                    """SELECT attachment_id, position, media_type, filename, size_bytes, sha256
+                       FROM attachments WHERE message_id=? ORDER BY position""",
+                    (message_id,),
+                ).fetchall()
+                if has_attachments
+                else []
+            )
+            return {
+                "nexus_id": self.nexus_id,
+                "message_id": message_id,
+                "attachments": [
+                    {
+                        "attachment_id": row["attachment_id"],
+                        "index": row["position"],
+                        "media_type": row["media_type"],
+                        "filename": row["filename"],
+                        "size_bytes": row["size_bytes"],
+                        "sha256": row["sha256"],
+                    }
+                    for row in rows
+                ],
+            }
+
+    def get_attachment(self, message_id: str, index: int, requester: Any) -> dict[str, Any]:
+        """Retrieve exact raw attachment bytes (base64-encoded for wire transport) and media type
+        after verifying message access authorization and stored digest integrity."""
+        if type(index) is not int or index < 0:
+            raise DeliveryError(
+                "invalid-request", "Attachment index must be a non-negative integer"
+            )
+        with self._db() as db:
+            message = self._message(db, message_id)
+            self._authorize_message_access(db, message, requester)
+            has_attachments = (
+                db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'"
+                ).fetchone()
+                is not None
+            )
+            row = (
+                db.execute(
+                    """SELECT attachment_id, position, media_type, filename, size_bytes,
+                              sha256, data
+                       FROM attachments WHERE message_id=? AND position=?""",
+                    (message_id, index),
+                ).fetchone()
+                if has_attachments
+                else None
+            )
+            if row is None:
+                raise DeliveryError("not-found", "Unknown attachment index")
+            raw = bytes(row["data"])
+            if len(raw) != row["size_bytes"] or sha256(raw).hexdigest() != row["sha256"]:
+                raise DeliveryError("integrity-conflict", "Stored attachment failed digest check")
+            return {
+                "nexus_id": self.nexus_id,
+                "message_id": message_id,
+                "attachment_id": row["attachment_id"],
+                "index": row["position"],
+                "media_type": row["media_type"],
+                "filename": row["filename"],
+                "size_bytes": row["size_bytes"],
+                "sha256": row["sha256"],
+                "content_base64": base64.b64encode(raw).decode("ascii"),
+            }
 
     @staticmethod
     def _message(db: sqlite3.Connection, message_id: str) -> sqlite3.Row:
@@ -647,14 +1104,38 @@ class Store:
             "deliveries": copies,
         }
 
-    def status(self, message_id: str) -> dict[str, Any]:
+    def status(self, message_id: str, *, for_delivery: bool = False) -> dict[str, Any]:
         with self._db() as db:
-            return self._status(db, message_id)
+            result = self._status(db, message_id)
+            if for_delivery:
+                result["expired"] = result["accepted_at"] < self._delivery_cutoff(db)
+            return result
+
+    def acceptance_receipts(self, ids: list[str]) -> dict[str, Any]:
+        """Read only retained, content-verified acceptance evidence, never delivery state."""
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 500:
+            raise DeliveryError("invalid-request", "Expected 1 to 500 message IDs")
+        placeholders = ",".join("?" for _ in ids)
+        with self._db() as db:
+            rows = db.execute(
+                f"SELECT id, envelope, accepted_at FROM messages WHERE id IN ({placeholders})",
+                [message_hash(mid) for mid in ids],
+            )
+            receipts = {
+                mid: accepted
+                for mid, encoded, accepted in rows
+                if matches_envelope(encoded, self.nexus_id, mid)
+            }
+        return {"nexus_id": self.nexus_id, "receipts": receipts}
 
     def notification_boundary(self) -> int:
         """Committed acceptance boundary for a new future-only subscription."""
         with self._db() as db:
-            return db.execute("SELECT coalesce(max(rowid),0) FROM messages").fetchone()[0]
+            current_max = db.execute("SELECT coalesce(max(rowid),0) FROM messages").fetchone()[0]
+            stored = db.execute(
+                "SELECT value FROM metadata WHERE key='message_rowid_floor'"
+            ).fetchone()
+            return max(current_max, int(stored[0]) if stored is not None else 0)
 
     def notification_page(
         self, recipient: Coordinator, after: int, *, limit: int = 50
@@ -685,8 +1166,14 @@ class Store:
                     "AS envelope,substr(m.topic,1,1025) AS topic,m.accepted_at FROM messages m "
                     "CROSS JOIN deliveries d ON d.message_id=m.id AND d.recipient=? "
                     "WHERE m.rowid>? AND m.sender<>? AND d.cancel_reason IS NULL "
-                    "ORDER BY m.rowid LIMIT ?",
-                    (endpoint["address"], after, endpoint["address"], limit),
+                    "AND m.accepted_at>=? ORDER BY m.rowid LIMIT ?",
+                    (
+                        endpoint["address"],
+                        after,
+                        endpoint["address"],
+                        self._delivery_cutoff(db),
+                        limit,
+                    ),
                 )
             ]
 
@@ -697,13 +1184,13 @@ class Store:
             key = self._endpoint(db, recipient)["address"]
             db.execute(
                 "UPDATE deliveries SET reason=?,updated_at=? WHERE recipient=? AND state=? "
-                "AND cancel_reason IS NULL AND reason IS NOT ? AND reason<>?",
-                (detail, utc_now(), key, State.PENDING, detail, TRANSPORT_LIMIT_REASON),
+                "AND cancel_reason IS NULL AND reason IS NOT ? AND reason NOT LIKE ?",
+                (detail, utc_now(), key, State.PENDING, detail, TRANSPORT_LIMIT_REASON + "%"),
             )
 
     def reserve(self, recipient: Any, *, max_bytes: int | None = None) -> dict[str, Any] | None:
-        if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1024):
-            raise DeliveryError("invalid-request", "Reservation budget must be at least 1024 bytes")
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+            raise DeliveryError("invalid-request", "Reservation budget must be nonnegative")
         with self._db(write=True) as db:
             endpoint = self._endpoint(db, recipient)
             key = endpoint["address"]
@@ -713,6 +1200,7 @@ class Store:
                 "SELECT 1 FROM deliveries WHERE recipient=? AND state=?", (key, State.IN_FLIGHT)
             ).fetchone():
                 return None
+            cutoff = self._delivery_cutoff(db)
             if max_bytes is not None:
                 selected = []
                 oversized = []
@@ -724,30 +1212,35 @@ class Store:
                          THEN m.envelope END AS envelope
                     FROM messages m JOIN deliveries d ON d.message_id=m.id
                     WHERE d.recipient=? AND d.state=? AND d.cancel_reason IS NULL
-                    ORDER BY m.sent_at,m.id""",
-                    (max_bytes, key, State.PENDING),
+                    AND m.accepted_at>=? ORDER BY m.sent_at,m.id""",
+                    (max_bytes, key, State.PENDING, cutoff),
                 )
                 for row in cursor:
                     # canonical({"envelope":<canonical>,"message_id":"<id>"}) adds 29 bytes.
                     size = row["env_bytes"] + len(row["id"]) + 29
                     if size + 2 > max_bytes:
-                        oversized.append(row["id"])
+                        oversized.append((row["id"], size + 2))
                         continue
                     if used + size + bool(selected) > max_bytes:
                         break
                     selected.append(row)
                     used += size + (len(selected) > 1)
                 cursor.close()
-                for message_id in oversized:
+                for message_id, actual in oversized:
+                    reason = (
+                        f"{TRANSPORT_LIMIT_REASON} ({actual} UTF-8 bytes in the message array, "
+                        f"limit {max_bytes}). Pending intact. Check delivery_status and withdraw "
+                        "before replacing with shorter text or an attachment."
+                    )
                     db.execute(
                         "UPDATE deliveries SET reason=?,updated_at=? "
                         "WHERE message_id=? AND recipient=? AND reason<>?",
                         (
-                            TRANSPORT_LIMIT_REASON,
+                            reason,
                             utc_now(),
                             message_id,
                             key,
-                            TRANSPORT_LIMIT_REASON,
+                            reason,
                         ),
                     )
                 rows = selected
@@ -756,8 +1249,9 @@ class Store:
                     db.execute(
                         """SELECT m.id,m.envelope FROM messages m JOIN deliveries d
                         ON d.message_id=m.id WHERE d.recipient=? AND d.state=?
-                        AND d.cancel_reason IS NULL ORDER BY m.sent_at,m.id""",
-                        (key, State.PENDING),
+                        AND d.cancel_reason IS NULL AND m.accepted_at>=?
+                        ORDER BY m.sent_at,m.id""",
+                        (key, State.PENDING, cutoff),
                     )
                 )
             if not rows:
@@ -791,13 +1285,15 @@ class Store:
         with self._db(write=True) as db:
             rows = list(
                 db.execute(
-                    """SELECT d.*,m.envelope,m.sent_at FROM deliveries d JOIN messages m
-                ON m.id=d.message_id WHERE d.attempt=? ORDER BY m.sent_at,m.id""",
+                    """SELECT d.*,m.envelope,m.sent_at,m.accepted_at
+                       FROM deliveries d JOIN messages m ON m.id=d.message_id
+                       WHERE d.attempt=? ORDER BY m.sent_at,m.id""",
                     (attempt,),
                 )
             )
             if not rows:
                 raise DeliveryError("stale-attempt", "Unknown delivery attempt")
+            cutoff = self._delivery_cutoff(db)
             active = []
             for row in rows:
                 if row["state"] != State.IN_FLIGHT or row["cancel_reason"] is not None:
@@ -806,6 +1302,20 @@ class Store:
                     raise DeliveryError(
                         "invalid-state", "An attempt cannot begin transmission twice"
                     )
+                if row["accepted_at"] < cutoff:
+                    # Release just this reservation. A transmitting sibling keeps its fence.
+                    db.execute(
+                        "UPDATE deliveries SET state=?,attempt=NULL,reason=?,updated_at=? "
+                        "WHERE message_id=? AND recipient=?",
+                        (
+                            State.PENDING,
+                            "Expired before transmission",
+                            utc_now(),
+                            row["message_id"],
+                            row["recipient"],
+                        ),
+                    )
+                    continue
                 db.execute(
                     "UPDATE deliveries SET transmitting=1,reason=?,updated_at=? WHERE "
                     "message_id=? AND recipient=?",
@@ -917,9 +1427,21 @@ class Store:
                         key,
                     ),
                 )
-                self._observe(
-                    db, message_id, key, {**evidence, "outcome": result, "attempt": attempt}
-                )
+                skip_duplicate_pending = False
+                if result == "pending":
+                    latest = db.execute(
+                        "SELECT observation FROM evidence WHERE message_id=? AND recipient=? "
+                        "ORDER BY sequence DESC LIMIT 1",
+                        (message_id, key),
+                    ).fetchone()
+                    if latest is not None:
+                        prev_obs = json.loads(latest["observation"])
+                        if {k: v for k, v in prev_obs.items() if k != "attempt"} == {
+                            k: v for k, v in observation.items() if k != "attempt"
+                        }:
+                            skip_duplicate_pending = True
+                if not skip_duplicate_pending:
+                    self._observe(db, message_id, key, observation)
             return self._status(db, message_id)
 
     def recover(self) -> list[dict[str, str]]:
@@ -996,8 +1518,8 @@ class Store:
                 for row in db.execute(
                     """SELECT m.* FROM messages m JOIN deliveries d ON d.message_id=m.id
                         WHERE d.recipient=? AND d.state=? AND d.cancel_reason IS NULL
-                        ORDER BY m.sent_at,m.id LIMIT ?""",
-                    (key, State.PENDING, self._limit(limit)),
+                        AND m.accepted_at>=? ORDER BY m.sent_at,m.id LIMIT ?""",
+                    (key, State.PENDING, self._delivery_cutoff(db), self._limit(limit)),
                 )
             ]
 
@@ -1094,3 +1616,197 @@ class Store:
                     (room_id,),
                 )
             ]
+
+    @staticmethod
+    def _delete_message_ids(db: sqlite3.Connection, message_ids: list[str]) -> tuple[int, int, int]:
+        if not message_ids:
+            return 0, 0, 0
+        current_max = db.execute("SELECT coalesce(max(rowid),0) FROM messages").fetchone()[0]
+        stored = db.execute("SELECT value FROM metadata WHERE key='message_rowid_floor'").fetchone()
+        floor = max(current_max, int(stored[0]) if stored is not None else 0)
+        db.execute(
+            "INSERT OR REPLACE INTO metadata VALUES ('message_rowid_floor', ?)",
+            (str(floor),),
+        )
+        has_attachments = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'"
+            ).fetchone()
+            is not None
+        )
+        deleted_deliveries = 0
+        deleted_evidence = 0
+        deleted_attachments = 0
+        for start in range(0, len(message_ids), 500):
+            chunk = message_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            deleted_evidence += db.execute(
+                f"DELETE FROM evidence WHERE message_id IN ({placeholders})", chunk
+            ).rowcount
+            if has_attachments:
+                deleted_attachments += db.execute(
+                    f"DELETE FROM attachments WHERE message_id IN ({placeholders})", chunk
+                ).rowcount
+            deleted_deliveries += db.execute(
+                f"DELETE FROM deliveries WHERE message_id IN ({placeholders})", chunk
+            ).rowcount
+            db.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", chunk)
+        return deleted_deliveries, deleted_evidence, deleted_attachments
+
+    def purge_messages(
+        self, *, before: str | None = None, max_bytes: int | None = None
+    ) -> dict[str, Any]:
+        """Permanently delete messages (with deliveries, evidence, and attachments): first any
+        accepted strictly before `before`, then oldest remaining messages until on-disk occupancy
+        is at or below `max_bytes`. Never interrupt active transmissions. Space pressure
+        alone cannot remove a message with any unsettled recipient."""
+        if before is None and max_bytes is None:
+            raise DeliveryError("invalid-request", "Specify before, max_bytes, or both")
+        cutoff = cutoff_timestamp(before) if before is not None else None
+        limit = retention_bytes_value(max_bytes)
+        deleted_messages = 0
+        deleted_deliveries = 0
+        deleted_evidence = 0
+        deleted_attachments = 0
+        skipped_in_flight = 0
+        unsettled = False
+        reclaimed = False
+        reclamation_busy = False
+
+        if cutoff is not None:
+            with self._db(write=True) as db:
+                rows = list(
+                    db.execute(
+                        """SELECT m.id,
+                                  EXISTS(
+                                      SELECT 1 FROM deliveries d
+                                      WHERE d.message_id=m.id AND d.state=?
+                                  ) AS in_flight
+                           FROM messages m
+                           WHERE m.accepted_at < ?""",
+                        (State.IN_FLIGHT, cutoff),
+                    )
+                )
+                deletable = [row["id"] for row in rows if not row["in_flight"]]
+                skipped_in_flight = len(rows) - len(deletable)
+                if deletable:
+                    d_count, e_count, a_count = self._delete_message_ids(db, deletable)
+                    deleted_messages += len(deletable)
+                    deleted_deliveries += d_count
+                    deleted_evidence += e_count
+                    deleted_attachments += a_count
+            if deleted_messages:
+                if not self._reclaim():
+                    reclamation_busy = True
+                reclaimed = True
+
+        if limit is not None:
+            total_bytes = sum(self._file_sizes())
+            if total_bytes > limit and not reclaimed:
+                if not self._reclaim():
+                    reclamation_busy = True
+                reclaimed = True
+                total_bytes = sum(self._file_sizes())
+            while total_bytes > limit and not reclamation_busy:
+                excess = total_bytes - limit
+                target_bytes = max(1, (excess * 3) // 4)
+                with self._db(write=True) as db:
+                    has_attachments = (
+                        db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'"
+                        ).fetchone()
+                        is not None
+                    )
+                    att_expr = (
+                        """+ coalesce(
+                               (SELECT sum(a.size_bytes + 128)
+                                FROM attachments a WHERE a.message_id=m.id),
+                               0
+                           )"""
+                        if has_attachments
+                        else ""
+                    )
+                    batch: list[str] = []
+                    estimated = 0
+                    cursor = db.execute(
+                        f"""SELECT m.id,
+                                  length(CAST(m.envelope AS BLOB)) + 128
+                                  + coalesce(
+                                      (SELECT sum(length(CAST(d.reason AS BLOB)) + 128)
+                                       FROM deliveries d WHERE d.message_id=m.id),
+                                      0
+                                  )
+                                  + coalesce(
+                                      (SELECT sum(length(CAST(e.observation AS BLOB)) + 64)
+                                       FROM evidence e WHERE e.message_id=m.id),
+                                      0
+                                  )
+                                  {att_expr} AS approx_bytes
+                           FROM messages m
+                           WHERE NOT EXISTS(
+                               SELECT 1 FROM deliveries d
+                               WHERE d.message_id=m.id AND d.state IN (?,?,?)
+                           )
+                           ORDER BY m.accepted_at, m.id""",
+                        (State.PENDING, State.IN_FLIGHT, State.UNCERTAIN),
+                    )
+                    for row in cursor:
+                        batch.append(row["id"])
+                        estimated += row["approx_bytes"]
+                        if estimated >= target_bytes or len(batch) >= SPACE_PURGE_BATCH_LIMIT:
+                            break
+                    cursor.close()
+                    if not batch:
+                        remaining_in_flight = db.execute(
+                            "SELECT count(DISTINCT message_id) FROM deliveries WHERE state=?",
+                            (State.IN_FLIGHT,),
+                        ).fetchone()[0]
+                        skipped_in_flight = max(skipped_in_flight, remaining_in_flight)
+                        unsettled = (
+                            db.execute(
+                                "SELECT 1 FROM deliveries WHERE state IN (?,?) LIMIT 1",
+                                (State.PENDING, State.UNCERTAIN),
+                            ).fetchone()
+                            is not None
+                        )
+                        break
+                    d_count, e_count, a_count = self._delete_message_ids(db, batch)
+                    deleted_messages += len(batch)
+                    deleted_deliveries += d_count
+                    deleted_evidence += e_count
+                    deleted_attachments += a_count
+                if not self._reclaim():
+                    reclamation_busy = True
+                    break
+                total_bytes = sum(self._file_sizes())
+
+        total_bytes = sum(self._file_sizes())
+        if limit is None:
+            target_reached = None
+            unreached_reason = None
+        elif total_bytes <= limit:
+            target_reached = True
+            unreached_reason = None
+        else:
+            target_reached = False
+            if reclamation_busy:
+                unreached_reason = "reclamation-busy"
+            elif unsettled:
+                unreached_reason = "unsettled-messages-and-non-message-storage-exceed-limit"
+            elif skipped_in_flight > 0:
+                unreached_reason = "in-flight-messages-and-non-message-storage-exceed-limit"
+            else:
+                unreached_reason = "non-message-storage-exceeds-limit"
+        return {
+            "nexus_id": self.nexus_id,
+            "before": cutoff,
+            "max_bytes": limit,
+            "deleted_messages": deleted_messages,
+            "deleted_deliveries": deleted_deliveries,
+            "deleted_evidence": deleted_evidence,
+            "deleted_attachments": deleted_attachments,
+            "skipped_in_flight": skipped_in_flight,
+            "total_bytes": total_bytes,
+            "target_reached": target_reached,
+            "unreached_reason": unreached_reason,
+        }

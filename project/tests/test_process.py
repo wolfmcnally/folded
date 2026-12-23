@@ -153,7 +153,7 @@ def test_process_crash_after_possible_input_recovers_without_sender_or_native_re
         with owned_server(machine) as server:
             client = Client(machine)
             nexus = client.call("nexus.create", {"name": "recovery"})["nexus_id"]
-            sender = client.call("coordinator.create", {"handle": "lead"}, nexus)["address"]
+            sender = client.call("coordinator.create", {"handle": "clu"}, nexus)["address"]
             recipient = Thread(machine.machine_id, "codex", fake_codex.session_id)
             client.call(
                 "register",
@@ -512,3 +512,186 @@ def test_disposable_diagnostics_demo_has_partial_unavailable_and_owned_cleanup(t
     assert result["server_stopped"] and result["temporary_state_removed"], (
         "DIAGNOSTIC_DEMO_LEFT_OWNED_RESOURCES"
     )
+
+
+def test_bounded_daemon_logs_rotate_by_size_and_age_across_sustained_writes_and_restart(tmp_path):
+    import socket
+    from datetime import UTC, datetime, timedelta
+
+    from folded.cli import main
+    from folded.logs import BoundedLogManager
+
+    now = [datetime(2026, 6, 1, 12, 0, tzinfo=UTC)]
+    log_dir = tmp_path / "unit-logs"
+    log_dir.mkdir()
+    last_archive = log_dir / "stdout.20260501T000000Z.999999.log"
+    last_archive.touch()
+    os.utime(last_archive, (now[0].timestamp(), now[0].timestamp()))
+    manager = BoundedLogManager(
+        log_dir,
+        max_bytes=8192,
+        max_age_days=7,
+        rotate_bytes=2048,
+        wall_clock=lambda: now[0],
+    )
+    try:
+        for index in range(60):
+            manager.stdout.write(f"stdout-line-{index:03d} " + ("a" * 300) + "\n")
+            manager.stderr.write(f"stderr-line-{index:03d} " + ("b" * 300) + "\n")
+        # Single chunk larger than rotate_bytes must still keep aggregate bytes bounded.
+        manager.stderr.write("burst-" + ("x" * 5000) + "\n")
+        unit_status = manager.status()
+        disk_total = sum(p.stat().st_size for p in log_dir.iterdir() if p.is_file())
+        assert (
+            unit_status["total_bytes"] == disk_total,
+            unit_status["total_bytes"] <= 8192,
+            unit_status["archive_count"] >= 1,
+            (log_dir / "stdout.log").exists(),
+            (log_dir / "stderr.log").exists(),
+        ) == (True, True, True, True, True), "LOG_MANAGER_EXCEEDED_AGGREGATE_BYTE_LIMIT"
+    finally:
+        manager.close()
+
+    # Age-prune expired archives and preserve monotonic archive naming across restart.
+    stale_archive = log_dir / "stderr.20260501T000000Z.000001.log"
+    stale_archive.write_bytes(b"stale" * 100)
+    old_ts = (now[0] - timedelta(days=10)).timestamp()
+    os.utime(stale_archive, (old_ts, old_ts))
+    now[0] = now[0] + timedelta(days=8)
+    reopened = BoundedLogManager(
+        log_dir,
+        max_bytes=8192,
+        max_age_days=7,
+        rotate_bytes=2048,
+        wall_clock=lambda: now[0],
+    )
+    try:
+        pruned = reopened.prune()
+        assert not stale_archive.exists(), "EXPIRED_LOG_ARCHIVE_SURVIVED_RESTART_PRUNE"
+        assert pruned["total_bytes"] == 0, "EXPIRED_ACTIVE_AND_ARCHIVE_LOGS_NOT_PRUNED"
+        # A slow trickle must not refresh a segment's age across appends and rotation.
+        reopened.stdout.write("old")
+        now[0] += timedelta(hours=12)
+        reopened.stdout.write("also old")
+        now[0] += timedelta(days=7)
+        reopened.stdout.write("recent")
+        assert [p.read_text() for p in log_dir.iterdir()] == ["recent"], (
+            "APPEND_EXTENDED_ACTIVE_LOG_LIFETIME"
+        )
+        for index in range(20):
+            reopened.stdout.write(f"after-restart-{index:02d} " + ("c" * 300) + "\n")
+        after_restart = reopened.status()
+        assert after_restart["total_bytes"] <= 8192 and after_restart["archive_count"] >= 1, (
+            "REOPENED_LOG_MANAGER_DID_NOT_ROTATE_WITHIN_BUDGET"
+        )
+    finally:
+        reopened.close()
+
+    machine = Machine.create(tmp_path / "machine")
+    assert main(["serve", "--state", str(machine.root), "--log-max-bytes", "8192"]) == 1, (
+        "LOG_FLAGS_WITHOUT_LOG_DIR_WERE_NOT_REFUSED"
+    )
+
+    # Real `folded serve --log-dir` startup pruning, live rotation, machine.storage.logs, restart.
+    serve_logs = tmp_path / "serve-logs"
+    serve_logs.mkdir()
+    expired_serve_log = serve_logs / "stdout.20260101T000000Z.000001.log"
+    expired_serve_log.write_bytes(b"expired-archive\n" * 100)
+    expired_ts = time.time() - (45 * 86400)
+    os.utime(expired_serve_log, (expired_ts, expired_ts))
+    oversized_active = serve_logs / "stdout.log"
+    oversized_active.write_bytes(b"legacy-unbounded-stdout\n" * 1000)
+
+    def start_serve(port: int) -> subprocess.Popen[str]:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "folded.cli",
+                "serve",
+                "--state",
+                str(machine.root),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--log-dir",
+                str(serve_logs),
+                "--log-max-bytes",
+                "16384",
+                "--log-max-age-days",
+                "30",
+                "--log-rotate-bytes",
+                "4096",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            assert proc.poll() is None, proc.stderr.read() if proc.stderr else "SERVE_EXITED"
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as resp:
+                    if json.loads(resp.read())["machine_id"] == machine.machine_id:
+                        return proc
+            except (URLError, OSError, ValueError):
+                time.sleep(0.05)
+        stop_serve(proc)
+        raise AssertionError("BOUNDED_LOG_SERVER_DID_NOT_BECOME_HEALTHY")
+
+    def stop_serve(proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    proc = start_serve(port)
+    try:
+        assert not expired_serve_log.exists(), "SERVE_STARTUP_DID_NOT_PRUNE_EXPIRED_ARCHIVE"
+        client = Client(Machine.open(machine.root))
+        for _ in range(80):
+            with urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+                resp.read()
+        storage1 = client.call("machine.storage", {})
+        logs1 = storage1["logs"]
+        disk1 = sum(p.stat().st_size for p in serve_logs.iterdir() if p.is_file())
+        assert (
+            logs1 is not None,
+            logs1["directory"] == str(serve_logs),
+            logs1["max_bytes"] == 16384,
+            logs1["max_age_days"] == 30,
+            logs1["rotate_bytes"] == 4096,
+            0 < logs1["total_bytes"] <= 16384,
+            disk1 <= 16384,
+            logs1["archive_count"] >= 1,
+        ) == (True, True, True, True, True, True, True, True), (
+            "SERVE_BOUNDED_LOGS_DID_NOT_ROTATE_AND_REPORT_WITHIN_LIMIT"
+        )
+    finally:
+        stop_serve(proc)
+
+    proc2 = start_serve(port)
+    try:
+        client = Client(Machine.open(machine.root))
+        for _ in range(40):
+            with urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+                resp.read()
+        storage2 = client.call("machine.storage", {})
+        logs2 = storage2["logs"]
+        disk2 = sum(p.stat().st_size for p in serve_logs.iterdir() if p.is_file())
+        assert logs2 is not None and 0 < logs2["total_bytes"] <= 16384 and disk2 <= 16384, (
+            "RESTARTED_SERVE_EXCEEDED_LOG_BUDGET"
+        )
+    finally:
+        stop_serve(proc2)

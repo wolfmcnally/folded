@@ -2,8 +2,9 @@
 exact receipts, delivery only on a native receipt, verified stop, and refusals for every
 surface Harness has not qualified for agy.
 
-Replies reproduce the producer's own harness.v1 agy runtime creation, deliver, reconcile and
-stop envelopes, and harness_agy.py trust, whose apply keeps data.plan beside data.trust."""
+Replies reproduce the producer's own shapes: Harness 67a7677 (agy runtime identical in the
+successor eaa6530) native-current-v2 creation, deliver, reconcile and stop envelopes, and
+harness_agy.py trust, whose apply keeps data.plan beside data.trust."""
 
 import hashlib
 import json
@@ -85,7 +86,7 @@ def effect(cwd, applied):
 
 
 def creation(where, **changes):
-    """Harness creation data, trimmed to the projection Folded reads."""
+    """d938aa8 creation data, trimmed to the projection Folded reads."""
     body = {
         "state": "created",
         "session_id": SESSION,
@@ -471,7 +472,7 @@ def test_agy_startup_timeout_settles_only_with_exact_cleanup_proof(host, proof):
             status="uncertain",
             dispatch="possible" if proof == "possible" else "not_started",
             reason="agy-startup-uncertain",
-            data={"lifecycle": {"resume": initial_resume}},
+            data={"lifecycle": {"resume": initial_resume, "diagnostic": "private fixture"}},
         ),
         reconcile={
             **reply(
@@ -498,6 +499,14 @@ def test_agy_startup_timeout_settles_only_with_exact_cleanup_proof(host, proof):
     assert host.operations() == ["deliver", "reconcile"]
     assert store.reserve(worker) is None
     if proof == "matching":
+        saved = result.evidence["initial_result"]["evidence"]["harness"]
+        assert saved["data"] == {"lifecycle": {"resume": initial_resume}}
+        assert result.evidence["harness"]["data"] == {"lifecycle": {"resume": reconciled_resume}}
+        assert host.machine.attempt(nexus, worker.as_dict(), attempt)["payload"] is None
+        host.machine.purge_local(before="9999-01-01", max_bytes=1)
+        with pytest.raises(DeliveryError, match="cannot change its input"):
+            host.machine.prepare_attempt(nexus, worker.as_dict(), attempt, "different input")
+        assert host.native.deliver(nexus, worker, route, attempt, messages) == result
         repeated = host.native.reconcile(nexus, worker, route, attempt)
         service._report(store, worker, attempt, messages, repeated.as_dict())
         assert store.status(message.id)["deliveries"][0] == copy

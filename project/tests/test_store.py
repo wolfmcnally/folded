@@ -68,7 +68,7 @@ def observation(
 def bus(tmp_path: Path) -> tuple[Store, Coordinator, Thread]:
     store = Store.create(tmp_path / "nexus.sqlite", "project")
     sender, worker = coordinator(), native()
-    store.register(sender, "lead")
+    store.register(sender, "clu")
     store.register(worker, "worker")
     return store, sender, worker
 
@@ -141,10 +141,10 @@ def test_canonical_retry_restart_and_creation_boundaries(bus, tmp_path, monkeypa
 
 
 def test_rename_binding_and_coordinator_inbox_reply_separation(bus, tmp_path):
-    store, lead, worker = bus
+    store, clu, worker = bus
     ops = coordinator()
     store.register(ops, "ops")
-    sent = store.prepare("lead", "worker", "Please investigate")
+    sent = store.prepare("clu", "worker", "Please investigate")
     store.accept(sent)
     store.rename(worker, "renamed")
     moved = native(session=worker.session_id)
@@ -159,23 +159,23 @@ def test_rename_binding_and_coordinator_inbox_reply_separation(bus, tmp_path):
     with pytest.raises(DeliveryError, match="ASCII"):
         store.rename(ops, "оps")
     reply = store.reply(sent.id, worker, "Here is my progress")
-    assert reply.to == lead and reply.reply_to == sent.id
+    assert reply.to == clu and reply.reply_to == sent.id
     store.accept(reply)
     before = store.status(reply.id)
-    assert [m["message_id"] for m in store.inbox(lead)] == [reply.id], (
+    assert [m["message_id"] for m in store.inbox(clu)] == [reply.id], (
         "COORDINATOR INBOX DELIVERY WAS MISROUTED"
     )
     assert store.inbox(ops) == [], "COORDINATOR INBOXES WERE MERGED"
-    store.inbox(lead)
+    store.inbox(clu)
     assert store.status(reply.id)["deliveries"] == before["deliveries"], (
         "INBOX READ CLAIMED DELIVERY WITHOUT ACK"
     )
     with pytest.raises(DeliveryError, match="has no copy"):
         store.acknowledge(reply.id, ops)
-    delivered = store.acknowledge(reply.id, lead)
+    delivered = store.acknowledge(reply.id, clu)
     assert delivered["deliveries"][0]["state"] == "delivered"
-    assert store.inbox(lead) == []
-    assert store.acknowledge(reply.id, lead)["deliveries"] == delivered["deliveries"], (
+    assert store.inbox(clu) == []
+    assert store.acknowledge(reply.id, clu)["deliveries"] == delivered["deliveries"], (
         "REPEATED ACK CHANGED DELIVERY EVIDENCE"
     )
     assert store.withdraw(reply.id)["deliveries"][0]["state"] == "delivered"
@@ -186,7 +186,7 @@ def test_rename_binding_and_coordinator_inbox_reply_separation(bus, tmp_path):
     assert other.lookup(worker)["handle"] == "different-handle"
     assert store.lookup(worker)["handle"] == "renamed"
     assert {row["handle"]: row["address"] for row in store.participants()} == {
-        "lead": lead.as_dict(),
+        "clu": clu.as_dict(),
         "ops": ops.as_dict(),
         "renamed": worker.as_dict(),
         "worker": moved.as_dict(),
@@ -627,7 +627,7 @@ def test_store_query_plans_use_indexes_and_repeated_withdraw_on_uncertain_is_ide
     store = Store.create(tmp_path / "indexed.sqlite", "indexed")
     sender = Coordinator(str(uuid4()))
     worker = Thread(str(uuid4()), "claude", str(uuid4()))
-    store.register(sender, "lead")
+    store.register(sender, "clu")
     store.register(worker, "worker", {"cwd": str(tmp_path)})
     with closing(sqlite3.connect(store.path)) as db:
         mode = db.execute("PRAGMA journal_mode").fetchone()[0]
@@ -701,3 +701,570 @@ def test_store_open_maps_sqlite_busy_to_unavailable_instead_of_not_initialized(
     finally:
         locker.rollback()
         locker.close()
+
+
+def _set_accepted_at(store: Store, message_id: str, accepted_at: str) -> None:
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("UPDATE messages SET accepted_at=? WHERE id=?", (accepted_at, message_id))
+        db.commit()
+
+
+def test_permanent_deletion_cutoff_space_reclamation_and_unreached_target(tmp_path):
+    store = Store.create(tmp_path / "retention.sqlite", "retention")
+    boss = Coordinator(str(uuid4()))
+    peer = Coordinator(str(uuid4()))
+    store.register(boss, "boss")
+    store.register(peer, "peer")
+    room = store.create_room("hall")
+    store.subscribe(room["name"], peer)
+
+    payload = "z" * 24000
+    stamps = [
+        "2026-01-01T00:00:00.000000Z",
+        "2026-01-05T12:00:00.000000Z",
+        "2026-01-10T00:00:00.000000Z",
+        "2026-01-15T00:00:00.000000Z",
+        "2026-01-20T00:00:00.000000Z",
+        "2026-01-25T00:00:00.000000Z",
+    ]
+    ids = []
+    for index, accepted_at in enumerate(stamps):
+        env = store.prepare(boss, peer, f"{index}:{payload}", topic="work/old")
+        store.accept(env)
+        store.acknowledge(env.id, peer)
+        _set_accepted_at(store, env.id, accepted_at)
+        ids.append(env.id)
+
+    before_usage = store.disk_usage()
+    assert (
+        before_usage["message_count"] == 6
+        and before_usage["total_bytes"]
+        == before_usage["db_bytes"] + before_usage["wal_bytes"] + before_usage["shm_bytes"]
+        and before_usage["total_bytes"] > 150000
+    ), "DISK_USAGE_MEASURE_WRONG"
+
+    # Cutoff date YYYY-MM-DD is strict UTC midnight: 2026-01-10T00:00:00.000000Z stays.
+    cut = store.purge_messages(before="2026-01-10")
+    assert (
+        cut["before"] == "2026-01-10T00:00:00.000000Z"
+        and cut["deleted_messages"] == 2
+        and cut["deleted_deliveries"] == 2
+        and cut["deleted_evidence"] == 2
+        and cut["skipped_in_flight"] == 0
+        and cut["target_reached"] is None
+        and cut["unreached_reason"] is None
+    ), "CUTOFF_DELETION_BOUNDARY_WRONG"
+    assert cut["total_bytes"] < before_usage["total_bytes"], "SQLITE_SPACE_NOT_RECLAIMED"
+    # Rows are permanently deleted from messages, deliveries, and evidence (not withdrawn).
+    with closing(sqlite3.connect(store.path)) as db:
+        remaining_ids = [r[0] for r in db.execute("SELECT id FROM messages ORDER BY accepted_at")]
+        assert remaining_ids == ids[2:], "WRONG_MESSAGES_REMAINED_AFTER_CUTOFF"
+        for deleted_id in ids[:2]:
+            assert (
+                db.execute("SELECT 1 FROM deliveries WHERE message_id=?", (deleted_id,)).fetchone()
+                is None
+            )
+            assert (
+                db.execute("SELECT 1 FROM evidence WHERE message_id=?", (deleted_id,)).fetchone()
+                is None
+            )
+    # Offset-aware timestamp normalizes to UTC and repeat call is idempotent.
+    repeat = store.purge_messages(before="2026-01-09T17:00:00-07:00")
+    assert repeat["before"] == "2026-01-10T00:00:00.000000Z" and repeat["deleted_messages"] == 0
+
+    # Composed age + space: first remove < 2026-01-15 (ids[2]), then trim oldest down to cap.
+    mid_usage = store.disk_usage()["total_bytes"]
+    cap = mid_usage - 30000
+    composed = store.purge_messages(before="2026-01-15", max_bytes=cap)
+    assert (
+        composed["target_reached"] is True
+        and composed["unreached_reason"] is None
+        and composed["total_bytes"] <= cap
+        and composed["deleted_messages"] >= 2
+    ), "COMPOSED_AGE_AND_SPACE_PURGE_FAILED"
+    assert store.status(ids[-1])["message_id"] == ids[-1], "NEWEST_MESSAGE_DELETED_OUT_OF_ORDER"
+
+    # Pinned WAL reader blocks reclamation: disk-driven deletion stops without deleting extra rows.
+    count_before_pin = store.disk_usage()["message_count"]
+    reader = sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM messages").fetchone()
+        pinned = store.purge_messages(max_bytes=1024)
+    finally:
+        reader.rollback()
+        reader.close()
+    assert (
+        pinned["deleted_messages"] == 0
+        and pinned["target_reached"] is False
+        and pinned["unreached_reason"] == "reclamation-busy"
+        and store.disk_usage()["message_count"] == count_before_pin
+    ), "PINNED_WAL_DELETED_EXTRA_MESSAGES"
+
+    # Unreachable byte limit reports target_reached=False truthfully instead of claiming success.
+    impossible = store.purge_messages(max_bytes=1024)
+    assert (
+        impossible["target_reached"] is False
+        and impossible["unreached_reason"] == "non-message-storage-exceeds-limit"
+        and impossible["total_bytes"] > 1024
+        and store.disk_usage()["message_count"] == 0
+    ), "UNREACHED_SPACE_TARGET_MISREPORTED"
+
+    # Metadata keys for retention/rowid_floor never leak into info() or rename_nexus().
+    assert store.set_retention(retain_days=30, max_bytes=2 * 1024**3) == {
+        "nexus_id": store.nexus_id,
+        "retain_days": 30,
+        "max_bytes": 2 * 1024**3,
+    }
+    assert set(store.info()) == {"nexus_id", "name"}, "INTERNAL_METADATA_LEAKED_INTO_INFO"
+    assert set(store.rename_nexus("clean")) == {"nexus_id", "name"}, (
+        "INTERNAL_METADATA_LEAKED_INTO_RENAME"
+    )
+    for bad_call in (
+        lambda: store.purge_messages(),
+        lambda: store.purge_messages(before="2026-01-10T12:00:00"),
+        lambda: store.purge_messages(before="2026-02-30"),
+        lambda: store.purge_messages(max_bytes=0),
+        lambda: store.purge_messages(max_bytes=True),
+        lambda: store.set_retention(retain_days=0),
+        lambda: store.set_retention(retain_days=True),
+        lambda: store.set_retention(max_bytes=-5),
+    ):
+        assert refusal_of(bad_call) == "invalid-request", "INVALID_RETENTION_INPUT_ACCEPTED"
+
+
+def test_permanent_deletion_delivery_retry_and_event_cursor_boundaries(tmp_path):
+    store = Store.create(tmp_path / "integrity.sqlite", "integrity")
+    sender = Coordinator(str(uuid4()))
+    coord = Coordinator(str(uuid4()))
+    worker = Thread(str(uuid4()), "claude", str(uuid4()))
+    store.register(sender, "sender")
+    store.register(coord, "coord")
+    store.register(worker, "worker", {"cwd": str(tmp_path)})
+
+    # 1. Active in_flight message is skipped; pending and uncertain old messages are deleted.
+    in_flight = store.prepare(sender, worker, "active:" + ("a" * 30000))
+    pending = store.prepare(sender, coord, "stale-pending")
+    uncertain = store.prepare(sender, worker, "stale-uncertain")
+    for env in (in_flight, pending, uncertain):
+        store.accept(env)
+
+    # Move uncertain to UNCERTAIN first, then reserve in_flight so only in_flight is active.
+    first_tranche = store.reserve(worker)
+    store.begin_transmission(first_tranche["attempt"])
+    for msg in first_tranche["messages"]:
+        outcome = "uncertain" if msg["message_id"] == uncertain.id else "pending"
+        store.report(
+            msg["message_id"],
+            worker,
+            first_tranche["attempt"],
+            outcome,
+            {"message_id": msg["message_id"], "recipient": worker.as_dict(), "source": "test"},
+        )
+    active_tranche = store.reserve(worker)
+    assert [m["message_id"] for m in active_tranche["messages"]] == [in_flight.id]
+    store.begin_transmission(active_tranche["attempt"])
+
+    # A space-only sweep must preserve every open copy and its attempt evidence.
+    before = [store.status(env.id)["deliveries"] for env in (in_flight, pending, uncertain)]
+    space = store.purge_messages(max_bytes=1024)
+    after = (
+        [store.status(env.id)["deliveries"] for env in (in_flight, pending, uncertain)]
+        if not space["deleted_messages"]
+        else []
+    )
+    assert (
+        space["deleted_messages"],
+        space["target_reached"],
+        space["unreached_reason"],
+        after,
+    ) == (0, False, "unsettled-messages-and-non-message-storage-exceed-limit", before), (
+        "CAPACITY_LOST_UNSETTLED_COPIES"
+    )
+    for env in (in_flight, pending, uncertain):
+        _set_accepted_at(store, env.id, "2026-01-01T00:00:00.000000Z")
+    boundary_before_purge = store.notification_boundary()
+    purged = store.purge_messages(before="2026-06-01", max_bytes=1024)
+    assert (
+        purged["deleted_messages"] == 2
+        and purged["skipped_in_flight"] == 1
+        and purged["target_reached"] is False
+        and purged["unreached_reason"] == "in-flight-messages-and-non-message-storage-exceed-limit"
+    ), "IN_FLIGHT_MESSAGE_WAS_NOT_PROTECTED"
+    assert store.inbox(coord) == [] and store.unresolved(worker) == []
+    assert refusal_of(lambda: store.status(pending.id)) == "not-found"
+    assert refusal_of(lambda: store.acknowledge(pending.id, coord)) == "not-found"
+    assert refusal_of(lambda: store.withdraw(uncertain.id)) == "not-found"
+    assert refusal_of(lambda: store.reply(pending.id, coord, "late")) == "not-found"
+    assert refusal_of(lambda: store.history(coord, after=pending.id)) == "not-found"
+
+    # Active in_flight attempt completes normally and is then deletable.
+    delivered = store.report(
+        in_flight.id,
+        worker,
+        active_tranche["attempt"],
+        "delivered",
+        {"message_id": in_flight.id, "recipient": worker.as_dict(), "source": "test"},
+    )
+    assert delivered["deliveries"][0]["state"] == "delivered"
+    final_purge = store.purge_messages(before="2026-06-01")
+    assert final_purge["deleted_messages"] == 1 and store.disk_usage()["message_count"] == 0
+
+    # 2. Exact-envelope retry after permanent deletion accepts anew (no tombstones).
+    reaccepted = store.accept(pending)
+    assert (
+        reaccepted["message_id"] == pending.id and reaccepted["deliveries"][0]["state"] == "pending"
+    ), "REACCEPT_AFTER_PERMANENT_DELETE_FAILED"
+
+    # 3. Monotonic rowid floor keeps notification_page working after table empty + VACUUM.
+    page = store.notification_page(coord, boundary_before_purge)
+    assert [row["message_id"] for row in page] == [pending.id] and (
+        page[0]["sequence"] > boundary_before_purge
+    ), "EVENT_CURSOR_BROKE_AFTER_PURGE"
+
+
+def test_space_purge_counts_attached_evidence_and_preserves_newer_suffix(tmp_path):
+    store = Store.create(tmp_path / "evidence-heavy.sqlite", "evidence-heavy")
+    sender = Coordinator(str(uuid4()))
+    worker = Thread(str(uuid4()), "claude", str(uuid4()))
+    store.register(sender, "sender")
+    store.register(worker, "worker", {"cwd": str(tmp_path)})
+
+    # Small message bodies (~1 KB total) with heavy attached evidence (~32 KB per message).
+    ids = []
+    for idx in range(10):
+        env = store.prepare(sender, worker, f"small-{idx}")
+        store.accept(env)
+        tranche = store.reserve(worker)
+        store.begin_transmission(tranche["attempt"])
+        store.report(
+            env.id,
+            worker,
+            tranche["attempt"],
+            "delivered",
+            {
+                "message_id": env.id,
+                "recipient": worker.as_dict(),
+                "source": "test",
+                "detail": "e" * 32000,
+            },
+        )
+        _set_accepted_at(store, env.id, f"2026-01-{idx + 1:02d}T00:00:00.000000Z")
+        ids.append(env.id)
+
+    before = store.disk_usage()
+    assert before["message_count"] == 10 and before["total_bytes"] > 300000
+    cap = before["total_bytes"] // 2
+    purged = store.purge_messages(max_bytes=cap)
+    assert (
+        purged["target_reached"] is True
+        and purged["total_bytes"] <= cap
+        and purged["deleted_messages"] < 10
+    ), "EVIDENCE_HEAVY_PURGE_OVERDELETED"
+    with closing(sqlite3.connect(store.path)) as db:
+        remaining = [r[0] for r in db.execute("SELECT id FROM messages ORDER BY accepted_at")]
+    assert len(remaining) >= 3 and remaining == ids[-len(remaining) :], (
+        "EVIDENCE_HEAVY_PURGE_DROPPED_NEWER_SUFFIX"
+    )
+
+
+def test_binary_attachments_storage_authorization_retry_and_retention(tmp_path):
+    import base64
+
+    from folded.model import MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE
+
+    store = Store.create(tmp_path / "attachments.sqlite", "attachments")
+    sender = Coordinator(str(uuid4()))
+    recipient = Coordinator(str(uuid4()))
+    outsider = Coordinator(str(uuid4()))
+    store.register(sender, "sender")
+    store.register(recipient, "recipient")
+    store.register(outsider, "outsider")
+
+    # Unchanged text-only message omits attachments from canonical envelope.
+    plain = store.prepare(sender, recipient, "plain text only")
+    assert "attachments" not in plain.as_dict(), "TEXT_ONLY_ENVELOPE_CHANGED"
+    store.accept(plain)
+
+    # Multiple non-UTF8 binary attachments stored as raw SQLite BLOB with separate media_type.
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(range(256)) * 120
+    bin_bytes = bytes(reversed(range(256))) * 80
+    png_b64 = base64.b64encode(png_bytes).decode("ascii")
+    bin_b64 = base64.b64encode(bin_bytes).decode("ascii")
+
+    env = store.prepare(
+        sender,
+        recipient,
+        "see screenshots",
+        attachments=[
+            {"media_type": "image/png", "filename": "screen.png", "content_base64": png_b64},
+            {
+                "media_type": "application/octet-stream",
+                "filename": "dump.bin",
+                "content_base64": bin_b64,
+            },
+        ],
+    )
+    assert "content_base64" not in env.canonical, "RAW_BLOB_LEAKED_INTO_ENVELOPE"
+    # Missing or tampered bytes refuse before acceptance.
+    assert refusal_of(lambda: store.accept(env)) == "invalid-request"
+    assert (
+        refusal_of(
+            lambda: store.accept(
+                env, attachments=[base64.b64encode(b"tampered").decode("ascii"), bin_b64]
+            )
+        )
+        == "integrity-conflict"
+    )
+    # Bounds refuse > MAX_ATTACHMENTS_PER_MESSAGE or > MAX_ATTACHMENT_BYTES.
+    assert (
+        refusal_of(
+            lambda: store.prepare(
+                sender,
+                recipient,
+                "too many",
+                attachments=[
+                    {"media_type": "application/octet-stream", "content_base64": "YQ=="}
+                    for _ in range(MAX_ATTACHMENTS_PER_MESSAGE + 1)
+                ],
+            )
+        )
+        == "invalid-request"
+    )
+    assert (
+        refusal_of(
+            lambda: store.prepare(
+                sender,
+                recipient,
+                "too big",
+                attachments=[
+                    {
+                        "media_type": "application/octet-stream",
+                        "size_bytes": MAX_ATTACHMENT_BYTES + 1,
+                        "sha256": "0" * 64,
+                    }
+                ],
+            )
+        )
+        == "invalid-request"
+    )
+
+    accepted = store.accept(env, attachments=[png_b64, bin_b64])
+    # Exact retry with or without re-sent blobs deduplicates with zero duplicate rows.
+    retried = store.accept(env, attachments=[png_b64, bin_b64])
+    assert retried["message_id"] == accepted["message_id"]
+    assert store.accept(env)["message_id"] == accepted["message_id"]
+
+    with closing(sqlite3.connect(store.path)) as db:
+        rows = db.execute(
+            "SELECT position, media_type, filename, size_bytes, typeof(data), data "
+            "FROM attachments WHERE message_id=? ORDER BY position",
+            (env.id,),
+        ).fetchall()
+    assert (
+        len(rows) == 2
+        and rows[0][4] == "blob"
+        and rows[0][5] == png_bytes
+        and (rows[0][1] == "image/png" and rows[1][5] == bin_bytes)
+    ), "ATTACHMENT_NOT_STORED_AS_RAW_BLOB"
+
+    # Recipient authorization and metadata-without-blob listing.
+    listed = store.list_attachments(env.id, recipient)
+    assert len(listed["attachments"]) == 2 and all(
+        "content_base64" not in item for item in listed["attachments"]
+    ), "LIST_ATTACHMENTS_LOADED_BLOBS"
+    got0 = store.get_attachment(env.id, 0, recipient)
+    got1 = store.get_attachment(env.id, 1, sender)
+    assert (
+        base64.b64decode(got0["content_base64"]) == png_bytes and got0["media_type"] == "image/png"
+    )
+    assert base64.b64decode(got1["content_base64"]) == bin_bytes
+    assert refusal_of(lambda: store.list_attachments(env.id, outsider)) == "unknown-destination", (
+        "UNAUTHORIZED_ATTACHMENT_LIST_ALLOWED"
+    )
+    assert refusal_of(lambda: store.get_attachment(env.id, 0, outsider)) == "unknown-destination", (
+        "UNAUTHORIZED_ATTACHMENT_GET_ALLOWED"
+    )
+
+    # Routine reads never carry raw blob bytes.
+    assert png_b64 not in json.dumps(store.inbox(recipient))
+    assert png_b64 not in json.dumps(store.history(recipient))
+    assert png_b64 not in json.dumps(store.status(env.id))
+
+    # Usage counts attachments and deletion removes them atomically with space reclamation.
+    usage_before = store.disk_usage()
+    assert usage_before["attachment_count"] == 2 and usage_before["attachment_bytes"] == len(
+        png_bytes
+    ) + len(bin_bytes), "DISK_USAGE_MISSING_ATTACHMENTS"
+
+    protected = store.purge_messages(max_bytes=1024)
+    assert protected["deleted_attachments"] == 0 and (
+        store.get_attachment(env.id, 0, recipient)["content_base64"] == png_b64
+    ), "CAPACITY_LOST_PENDING_ATTACHMENT"
+    _set_accepted_at(store, env.id, "2026-01-01T00:00:00.000000Z")
+    purged = store.purge_messages(before="2026-06-01")
+    assert (
+        purged["deleted_messages"] == 1
+        and purged["deleted_attachments"] == 2
+        and purged["total_bytes"] < usage_before["total_bytes"]
+    ), "ATTACHMENT_PURGE_OR_RECLAMATION_FAILED"
+    usage_after = store.disk_usage()
+    assert usage_after["attachment_count"] == 0 and usage_after["attachment_bytes"] == 0
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute("SELECT count(*) FROM attachments").fetchone()[0] == 0, (
+            "ORPHAN_ATTACHMENT_BLOBS_REMAINED"
+        )
+
+
+def test_restart_safe_legacy_schema_migration_compacts_evidence_and_reclaims_space(tmp_path):
+    from datetime import UTC, datetime
+
+    # Build a representative pre-v2 nexus SQLite file (no attachments table, no schema_version).
+    legacy_path = tmp_path / "legacy-nexus.sqlite"
+    nexus_id = str(uuid4())
+    sender = Coordinator(str(uuid4()))
+    worker = Thread(str(uuid4()), "claude", str(uuid4()))
+    with closing(sqlite3.connect(legacy_path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(
+            """
+            CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE endpoints (address TEXT PRIMARY KEY, handle TEXT NOT NULL UNIQUE,
+                route TEXT NOT NULL, managed INTEGER NOT NULL CHECK(managed IN (0,1)));
+            CREATE TABLE rooms (room_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+            CREATE TABLE subscriptions (room_id TEXT REFERENCES rooms(room_id),
+                address TEXT REFERENCES endpoints(address), PRIMARY KEY(room_id,address));
+            CREATE TABLE messages (id TEXT PRIMARY KEY, envelope TEXT NOT NULL,
+                sender TEXT NOT NULL, room_id TEXT, sent_at TEXT NOT NULL,
+                accepted_at TEXT NOT NULL, topic TEXT);
+            CREATE TABLE deliveries (message_id TEXT REFERENCES messages(id),
+                recipient TEXT REFERENCES endpoints(address), state TEXT NOT NULL,
+                reason TEXT NOT NULL, attempt TEXT, transmitting INTEGER NOT NULL DEFAULT 0,
+                cancel_reason TEXT, updated_at TEXT NOT NULL, bounce_id TEXT,
+                PRIMARY KEY(message_id,recipient));
+            CREATE TABLE evidence (sequence INTEGER PRIMARY KEY, message_id TEXT NOT NULL,
+                recipient TEXT NOT NULL, observed_at TEXT NOT NULL, observation TEXT NOT NULL);
+            """
+        )
+        db.execute("PRAGMA application_id=0x464F4C32")
+        db.executemany(
+            "INSERT INTO metadata VALUES (?,?)", (("nexus_id", nexus_id), ("name", "old"))
+        )
+        db.commit()
+
+    store = Store.open(legacy_path)
+    assert store.retention() == {
+        "nexus_id": nexus_id,
+        "retain_days": 30,
+        "max_bytes": 2_000_000_000,
+    }, "SHIPPED_DEFAULTS_NOT_ACTIVE"
+    store.register(sender, "sender")
+    store.register(worker, "worker", {"cwd": str(tmp_path)})
+
+    kept = store.prepare(sender, worker, "kept recent")
+    expired = store.prepare(sender, worker, "old expired")
+    active = store.prepare(sender, worker, "old but in flight")
+    for env in (kept, expired, active):
+        store.accept(env)
+    _set_accepted_at(store, kept.id, "2026-12-10T00:00:00.000000Z")
+    _set_accepted_at(store, expired.id, "2026-01-01T00:00:00.000000Z")
+    _set_accepted_at(store, active.id, "2026-01-01T00:00:00.000000Z")
+
+    # Reserve active so it is in_flight and must be protected during migration retention.
+    with closing(sqlite3.connect(legacy_path)) as db:
+        db.execute(
+            "UPDATE deliveries SET state='in_flight', attempt='att-live', transmitting=1 "
+            "WHERE message_id=?",
+            (active.id,),
+        )
+        # Seed 15 bloated legacy evidence rows (20 KB each + changing observed_at + initial_result).
+        raw_blob = {"transcript_tail": "b" * 20000}
+        worker_key = json.dumps(worker.as_dict(), sort_keys=True, separators=(",", ":"))
+        for i in range(14):
+            obs = {
+                "message_id": kept.id,
+                "recipient": worker.as_dict(),
+                "source": "native-executor",
+                "detail": "input-evidence-unresolved",
+                "outcome": "uncertain",
+                "attempt": "att-kept",
+                "harness": {
+                    "protocol": "harness.v1",
+                    "operation": "reconcile",
+                    "status": "uncertain",
+                    "dispatch": "possible",
+                    "cleanup": "ok",
+                    "reason": "input-evidence-unresolved",
+                    "observed_at": f"2026-12-10T00:00:{i:02d}Z",
+                    "data": raw_blob,
+                    "evidence": [],
+                    "consumer_process": {"returncode": 0, "cleanup": "ok", "reason": None},
+                },
+            }
+            db.execute(
+                "INSERT INTO evidence(message_id,recipient,observed_at,observation) "
+                "VALUES (?,?,?,?)",
+                (kept.id, worker_key, f"2026-12-10T00:00:{i:02d}.000000Z", json.dumps(obs)),
+            )
+        final_obs = {
+            "message_id": kept.id,
+            "recipient": worker.as_dict(),
+            "source": "native-executor",
+            "detail": "Exact native user-input evidence",
+            "outcome": "delivered",
+            "attempt": "att-kept",
+            "native_item_id": "item-99",
+            "fingerprint": "a" * 64,
+            "initial_result": {"outcome": "uncertain", "evidence": {"harness": {"data": raw_blob}}},
+            "harness": {
+                "operation": "reconcile",
+                "status": "ok",
+                "dispatch": "confirmed",
+                "cleanup": "ok",
+                "observed_at": "2026-12-10T00:05:00Z",
+                "data": raw_blob,
+            },
+        }
+        db.execute(
+            "INSERT INTO evidence(message_id,recipient,observed_at,observation) VALUES (?,?,?,?)",
+            (kept.id, worker_key, "2026-12-10T00:05:00.000000Z", json.dumps(final_obs)),
+        )
+        db.commit()
+
+    report = store.migrate(now=datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC), apply_retention=True)
+    assert (
+        report["migrated"] is True
+        and report["compacted_evidence_rows"] >= 2
+        and report["deduped_evidence_rows"] == 13
+        and report["deleted_messages"] == 1
+        and report["skipped_in_flight"] == 1
+        and report["reclamation_busy"] is False
+        and report["reclaimed_bytes"] > 200000
+        and report["bytes_after"] < report["bytes_before"]
+    ), "LEGACY_MIGRATION_FAILED_OR_DID_NOT_RECLAIM"
+
+    kept_ev = store.status(kept.id)["deliveries"][0]["evidence"]
+    assert (
+        len(kept_ev) == 2
+        and kept_ev[-1]["native_item_id"] == "item-99"
+        and ("initial_result" not in kept_ev[-1] and "data" not in kept_ev[-1].get("harness", {}))
+    ), "MIGRATED_EVIDENCE_LOST_RECEIPT_OR_KEPT_BLOAT"
+    assert store.status(active.id)["deliveries"][0]["state"] == "in_flight"
+    assert refusal_of(lambda: store.status(expired.id)) == "not-found"
+
+    # Restart-safe idempotency: reopening and re-running migrate is a clean no-op.
+    reopened = Store.open(legacy_path)
+    second = reopened.migrate(now=datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC))
+    assert (
+        second["migrated"] is False
+        and second["compacted_evidence_rows"] == 0
+        and second["deduped_evidence_rows"] == 0
+    ), "MIGRATION_NOT_IDEMPOTENT"
+
+    # Explicit operator override to disable persists across reopen (never reverts to default).
+    reopened.set_retention(retain_days=None, max_bytes=None)
+    assert Store.open(legacy_path).retention() == {
+        "nexus_id": nexus_id,
+        "retain_days": None,
+        "max_bytes": None,
+    }, "EXPLICIT_DISABLE_LOST_ON_REOPEN"

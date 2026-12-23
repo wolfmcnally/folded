@@ -124,7 +124,7 @@ def test_pending_delivery_precedes_backlog_reconciliation_and_nothing_is_replaye
     with running_service(machine, fake.native(machine)) as server:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "backlog"})["nexus_id"]
-        sender = client.call("coordinator.create", {"handle": "lead"}, nexus)["address"]
+        sender = client.call("coordinator.create", {"handle": "clu"}, nexus)["address"]
         held = Thread(machine.machine_id, "claude", str(uuid4()))
         ready = Thread(machine.machine_id, "claude", str(uuid4()))
         fake.live(held.session_id, hold=True)
@@ -310,7 +310,7 @@ def test_a_late_native_receipt_is_confirmed_ahead_of_the_backlog_without_replay(
     with running_service(machine, fake.native(machine)) as server:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "late"})["nexus_id"]
-        sender = client.call("coordinator.create", {"handle": "lead"}, nexus)["address"]
+        sender = client.call("coordinator.create", {"handle": "clu"}, nexus)["address"]
         old, new = sorted(
             (Thread(machine.machine_id, "claude", str(uuid4())) for _ in range(2)),
             key=lambda t: t.session_id,
@@ -367,7 +367,7 @@ def test_reconcile_evicts_withdrawn_attempts_from_waiting_backoff_map(
     with running_service(machine, fake.native(machine)) as server:
         client = Client(machine)
         nexus = client.call("nexus.create", {"name": "evict"})["nexus_id"]
-        sender = client.call("coordinator.create", {"handle": "lead"}, nexus)["address"]
+        sender = client.call("coordinator.create", {"handle": "clu"}, nexus)["address"]
         client.call(
             "register",
             {"address": thread.as_dict(), "handle": "evict", "route": fake.route()},
