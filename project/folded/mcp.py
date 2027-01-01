@@ -62,8 +62,8 @@ PARAMETER_DESCRIPTIONS: dict[str, str] = {
     ),
     "machine_id": "The MachineID to act on; defaults to this machine.",
     "harness": (
-        "Native provider: claude, codex or agy. Omitted on inventory, release and maintenance "
-        "tools means claude and codex only; pass agy explicitly."
+        "Native provider: claude, codex, agy or grok. Omitted on inventory, release and "
+        "maintenance tools means claude and codex only; pass agy or grok explicitly."
     ),
     "allow_interactive": (
         "Claude only; omit it for Codex. Opts in to Harness typing into a temporary Claude "
@@ -85,7 +85,7 @@ PARAMETER_DESCRIPTIONS: dict[str, str] = {
     "cols": "Terminal columns.",
     "compaction": (
         "The compaction identifiers a session_compact result returned: Codex turn_id and "
-        "item_id, or Claude/agy boundary_id."
+        "item_id, or Claude/agy/grok boundary_id."
     ),
     "action": "subscribe or unsubscribe.",
     "prefix": "Match topic as a slash-segment prefix.",
@@ -101,7 +101,7 @@ PARAMETER_DESCRIPTIONS: dict[str, str] = {
 }
 TOOL_PARAMETER_DESCRIPTIONS: dict[tuple[str, str], str] = {
     ("provider_update", "machine_id"): "The exact MachineID whose provider CLI to update.",
-    ("provider_update", "harness"): "The one provider to update: claude, codex or agy.",
+    ("provider_update", "harness"): "The one provider to update: claude, codex, agy or grok.",
     ("provider_update", "dry_run"): (
         "Required. true reads local help, version and metadata only and changes nothing; "
         "false runs the native CLI updater once."
@@ -168,7 +168,9 @@ TOOL_PARAMETER_DESCRIPTIONS: dict[tuple[str, str], str] = {
     ("register_thread", "route"): (
         "Observed native route: {cwd}, plus app_server_endpoint for Codex."
     ),
-    ("start_worker", "route"): "Codex only: {app_server_endpoint}; pass {} for Claude or agy.",
+    ("start_worker", "route"): (
+        "Codex only: {app_server_endpoint}; pass {} for Claude, agy or grok."
+    ),
     ("register_thread", "address"): (
         "The exact native address {machine_id, harness, session_id} to register."
     ),
@@ -187,8 +189,8 @@ TOOL_PARAMETER_DESCRIPTIONS: dict[tuple[str, str], str] = {
     ("start_worker", "model"): "Explicit model; no provider default is used.",
     ("start_worker", "effort"): "Explicit effort; no provider default is used.",
     ("start_worker", "harness"): (
-        "Native provider for the new session: claude, codex or agy (Harness-owned agy "
-        "worker; needs agy trust_apply on that machine)."
+        "Native provider for the new session: claude, codex, agy or grok (Harness-owned agy/grok "
+        "worker; needs provider trust_apply on that machine)."
     ),
     ("session_name_sync", "participant"): (
         "An existing participant's handle or exact address; adoption does not apply here."
@@ -350,7 +352,7 @@ def create_mcp(client: Client) -> MCPServer:
     server = FoldedSpace(
         "folded-space",
         title="FoldedSpace",
-        version="0.3.2",
+        version="0.4.0",
         extensions=[CoordinatorEvents(client)],
         middleware=[event_capability],
         instructions=(
@@ -626,7 +628,7 @@ def create_mcp(client: Client) -> MCPServer:
     @server.tool(annotations=read)
     async def discover_sessions(
         nexus_id: str,
-        harness: Literal["claude", "codex", "agy"],
+        harness: Literal["claude", "codex", "agy", "grok"],
         machine_id: str | None = None,
         query: str | None = None,
         state: str | None = None,
@@ -791,7 +793,7 @@ def create_mcp(client: Client) -> MCPServer:
         timeout_seconds: float | None = None,
         max_bytes: int = 32768,
     ) -> Annotated[CallToolResult, contracts.SessionCancelResult]:
-        """Cancel an active agy turn on a live owned session without closing its frontend.
+        """Cancel an active agy or grok turn on a live owned session without closing its frontend.
         Also answers any pending native permission callbacks solely with cancelled (never
         allow or deny). Non-starting: a closed frontend returns unavailable. Refused for
         Claude and Codex. timeout_seconds up to 25 (default 10).
@@ -909,7 +911,7 @@ def create_mcp(client: Client) -> MCPServer:
     async def machine_inventory(
         nexus_id: str,
         machine_id: str | None = None,
-        harness: Literal["claude", "codex", "agy"] | None = None,
+        harness: Literal["claude", "codex", "agy", "grok"] | None = None,
         limit: int | None = None,
         timeout_seconds: float | None = None,
         max_bytes: int | None = None,
@@ -934,7 +936,7 @@ def create_mcp(client: Client) -> MCPServer:
     async def release_check(
         nexus_id: str,
         machine_id: str | None = None,
-        harness: Literal["claude", "codex", "agy"] | None = None,
+        harness: Literal["claude", "codex", "agy", "grok"] | None = None,
         components: list[Literal["cli", "daemon", "desktop"]] | None = None,
         timeout_seconds: float | None = None,
         max_bytes: int | None = None,
@@ -961,7 +963,7 @@ def create_mcp(client: Client) -> MCPServer:
     async def maintenance_plan(
         nexus_id: str,
         machine_id: str | None = None,
-        harness: Literal["claude", "codex", "agy"] | None = None,
+        harness: Literal["claude", "codex", "agy", "grok"] | None = None,
         components: list[Literal["cli", "daemon", "desktop"]] | None = None,
         participants: list[dict[str, str] | str] | None = None,
         registered: bool | None = None,
@@ -993,7 +995,7 @@ def create_mcp(client: Client) -> MCPServer:
     async def provider_update(
         nexus_id: str,
         machine_id: str,
-        harness: Literal["claude", "codex", "agy"],
+        harness: Literal["claude", "codex", "agy", "grok"],
         dry_run: StrictBool,
         components: list[Literal["cli"]] | None = None,
         expected_executable: str | None = None,
@@ -1331,7 +1333,7 @@ def create_mcp(client: Client) -> MCPServer:
 
     @server.tool(annotations=launch)
     async def start_worker(
-        harness: Literal["codex", "claude", "agy"],
+        harness: Literal["codex", "claude", "agy", "grok"],
         cwd: str,
         route: dict[str, str],
         model: str,

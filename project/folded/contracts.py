@@ -13,7 +13,7 @@ from folded.model import REASONS, State
 
 Reason = Literal[tuple(sorted(REASONS))]  # type: ignore[valid-type]
 DeliveryState = Literal[tuple(state.value for state in State)]  # type: ignore[valid-type]
-HarnessName = Literal["claude", "codex", "agy"]
+HarnessName = Literal["claude", "codex", "agy", "grok"]
 
 UNKNOWN = "null means unknown or not observed, never false."
 HARNESS = "Produced by the machine's pinned Harness (harness.v1); Folded passes it through."
@@ -613,11 +613,14 @@ class Launch(Record):
         description="First-party effective settings; null when not observed at launch."
     )
     effective_source: Literal[
-        "codex-thread-start", "agy-native-readback", "not-observed-at-launch"
+        "codex-thread-start",
+        "agy-native-readback",
+        "grok-native-readback",
+        "not-observed-at-launch",
     ] = Field(
         description="codex-thread-start: Codex's own thread/start response, matched exactly "
-        "before any input. agy-native-readback: Harness's native model, thought-level and "
-        "execution-mode readback at creation (including original creation readback); mismatches "
+        "before any input. agy-native-readback / grok-native-readback: Harness's native settings "
+        "readback at creation (including original creation readback); mismatches "
         "are listed, the session exists. "
         "not-observed-at-launch: Claude reports no durable effective "
         "settings at creation and an unknown model is not detected at launch; read "

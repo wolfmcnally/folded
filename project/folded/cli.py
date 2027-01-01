@@ -360,7 +360,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         child.add_argument("--max-bytes", type=int)
         if action == "settings-update":
-            child.add_argument("--model", help="Codex catalog id, exact Claude label or agy id")
+            child.add_argument(
+                "--model", help="Codex catalog id, exact Claude label, agy id or grok id"
+            )
             child.add_argument("--effort")
             child.add_argument(
                 "--execution-mode",
@@ -370,10 +372,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if action == "compact-status":
             child.add_argument("--turn-id", help="Codex compaction turn id")
             child.add_argument("--item-id", help="Codex compaction item id")
-            child.add_argument("--boundary-id", help="Claude or agy compaction boundary id")
+            child.add_argument("--boundary-id", help="Claude, agy or grok compaction boundary id")
     cancel_turn = session.add_parser(
         "cancel",
-        help="agy only: cancel an active turn and pending permission callbacks without closing",
+        help="agy/grok only: cancel active turn and pending permission callbacks without closing",
     )
     _common(cancel_turn)
     cancel_turn.add_argument("participant", type=_value)
@@ -496,7 +498,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             child.add_argument("--prompt", default="Wait for messages.")
             settings = child.add_argument_group(
                 "Launch settings",
-                "model and effort are required for claude, codex and agy; no provider default is "
+                "model and effort are required for claude, codex, agy and grok; no provider "
+                "default is "
                 "used. Codex effective values must match its thread/start reply or the new thread "
                 "is refused before input; Claude effective values are not observed at launch; agy "
                 "reports native readback with any mismatches. Claude and agy starts first have "

@@ -13,10 +13,11 @@ from hashlib import sha256
 from typing import Any
 from uuid import UUID, uuid4
 
-HARNESSES = ("claude", "codex", "agy")
-UPDATABLE_HARNESSES = ("claude", "codex", "agy")
+HARNESSES = ("claude", "codex", "agy", "grok")
+UPDATABLE_HARNESSES = ("claude", "codex", "agy", "grok")
 COMPONENTS = ("cli", "daemon", "desktop")
 AGY_PREINPUT_RESUME_REASONS = frozenset({"agy-startup-uncertain", "agy-native-deadline"})
+GROK_PREINPUT_RESUME_REASONS = frozenset({"grok-startup-uncertain", "grok-native-deadline"})
 
 REASONS = frozenset(
     {
@@ -484,7 +485,7 @@ class Thread:
 
     def __post_init__(self) -> None:
         identifier(self.machine_id)
-        if not isinstance(self.harness, str) or self.harness not in {"codex", "claude", "agy"}:
+        if not isinstance(self.harness, str) or self.harness not in HARNESSES:
             raise DeliveryError("invalid-envelope", "Unsupported native harness")
         if not isinstance(self.session_id, str) or not self.session_id:
             raise DeliveryError("invalid-envelope", "A native session ID is required")

@@ -23,6 +23,7 @@ from folded.launch import LaunchJournal, background_id, launch_output
 from folded.machine import Machine
 from folded.model import (
     AGY_PREINPUT_RESUME_REASONS,
+    GROK_PREINPUT_RESUME_REASONS,
     DeliveryError,
     Thread,
     canonical,
@@ -158,10 +159,10 @@ def launch_posture(harness: str, posture: dict | None) -> dict:
             or any(ord(char) < 32 or ord(char) == 127 for char in value)
         ):
             raise DeliveryError("invalid-request", f"Launch setting {key} must be a plain value")
-    if harness in {"codex", "agy"} and not CODEX_EFFORT.fullmatch(requested["effort"]):
+    if harness in {"codex", "agy", "grok"} and not CODEX_EFFORT.fullmatch(requested["effort"]):
         raise DeliveryError(
             "invalid-request",
-            ("Codex" if harness == "codex" else "agy")
+            ("Codex" if harness == "codex" else harness)
             + " effort must match [A-Za-z][A-Za-z0-9_-]*; nothing was launched",
         )
     if harness == "claude" and requested["effort"] not in CLAUDE_EFFORT:
@@ -169,11 +170,11 @@ def launch_posture(harness: str, posture: dict | None) -> dict:
             "invalid-request",
             "Claude effort is one of " + ", ".join(CLAUDE_EFFORT) + "; nothing was launched",
         )
-    if harness in {"claude", "agy"} and {"sandbox", "approval_policy"} & set(requested):
+    if harness in {"claude", "agy", "grok"} and {"sandbox", "approval_policy"} & set(requested):
         raise DeliveryError(
             "invalid-request",
             "sandbox and approval_policy are Codex-only; no "
-            + ("Claude" if harness == "claude" else "agy")
+            + ("Claude" if harness == "claude" else harness)
             + " launch was attempted",
         )
     if "sandbox" in requested and requested["sandbox"] not in CODEX_SANDBOX:
@@ -348,7 +349,7 @@ class CodexConnection:
             self.request(
                 "initialize",
                 {
-                    "clientInfo": {"name": "folded", "version": "0.3.2"},
+                    "clientInfo": {"name": "folded", "version": "0.4.0"},
                     "capabilities": {"experimentalApi": True},
                 },
             )
@@ -402,6 +403,7 @@ class Native:
             "claude": threading.Lock(),
             "codex": threading.Lock(),
             "agy": threading.Lock(),
+            "grok": threading.Lock(),
         }
         self.vendor = HarnessClient(machine.root, claude_config=claude_config)
         self.launches = LaunchJournal(machine.root, machine.machine_id)
@@ -636,8 +638,9 @@ class Native:
             },
         }
 
-    def _start_agy(
+    def _start_acp(
         self,
+        vendor: str,
         cwd: str,
         route: dict,
         prompt: str,
@@ -646,15 +649,16 @@ class Native:
         name: str | None,
         reservation: str | None,
     ) -> dict:
-        """One Harness agy creation under its own launch fence. The attempt id is Harness's
-        correlation, so a lost reply is reconciled from Harness's receipt and never repeated."""
+        """One Harness ACP creation (`agy` or `grok`) under its own launch fence. The attempt id
+        is Harness's correlation, so a lost reply is reconciled from Harness's receipt and never
+        repeated."""
         if set(route) - {"cwd"}:
-            raise NotStarted("invalid-request", "agy launch route fields are cwd only")
+            raise NotStarted("invalid-request", f"{vendor} launch route fields are cwd only")
         timeout = min(AGY_CREATE_BUDGET, launch_end - time.monotonic() - CLEANUP_MARGIN)
         if timeout < 2:
-            raise NotStarted("unavailable", "No time left for agy creation; nothing ran")
+            raise NotStarted("unavailable", f"No time left for {vendor} creation; nothing ran")
         try:
-            attempt = self.launches.begin_harness("agy", route, requested, name, reservation)
+            attempt = self.launches.begin_harness(vendor, route, requested, name, reservation)
         except OSError:
             raise NotStarted(
                 "unavailable", "Cannot retain native launch fence; no launch attempted"
@@ -676,7 +680,7 @@ class Native:
                 pass
             return DeliveryError(
                 "unavailable",
-                f"agy creation unconfirmed ({reason}); launch_attempt {attempt_id}"
+                f"{vendor} creation unconfirmed ({reason}); launch_attempt {attempt_id}"
                 + (f"; native session {session} may exist" if session else "")
                 + "; inspect worker list, launch attempts and Harness receipts before any retry",
             )
@@ -691,6 +695,7 @@ class Native:
                 attempt_id,
                 timeout=timeout,
                 end=launch_end,
+                vendor=vendor,
             )
         except HarnessFailure as exc:
             if not exc.possible:
@@ -703,7 +708,8 @@ class Native:
                 except OSError:
                     pass
                 raise NotStarted(
-                    "unavailable", f"Harness agy creation refused ({exc.reason}); nothing ran"
+                    "unavailable",
+                    f"Harness {vendor} creation refused ({exc.reason}); nothing ran",
                 ) from None
             raise unconfirmed(exc.reason) from None
         creation = result["data"].get("creation") or {}
@@ -724,10 +730,10 @@ class Native:
                     pass
                 raise NotStarted(
                     "unavailable",
-                    f"Harness agy creation refused ({result['reason']}); nothing ran",
+                    f"Harness {vendor} creation refused ({result['reason']}); nothing ran",
                 )
             raise unconfirmed(result["reason"])
-        thread = Thread(self.machine.machine_id, "agy", session)
+        thread = Thread(self.machine.machine_id, vendor, session)
         try:
             self.machine.record_worker(
                 thread.as_dict(), route, None, None, "created", exclusive=True
@@ -740,8 +746,9 @@ class Native:
             effective = {
                 "model": native.get("model"),
                 "effort": native.get("effort"),
-                "execution_mode": native.get("execution_mode"),
             }
+            if vendor == "agy":
+                effective["execution_mode"] = native.get("execution_mode")
             origin = native.get("creation")
             if isinstance(origin, dict):
                 effective["creation"] = {
@@ -756,16 +763,23 @@ class Native:
                     )
                     if key in origin
                 }
-        requested_agy = {**requested, "execution_mode": "auto"}
+        requested_eff = (
+            {**requested, "execution_mode": "auto"} if vendor == "agy" else dict(requested)
+        )
+        compare_keys = (
+            ("model", "effort", "execution_mode") if vendor == "agy" else ("model", "effort")
+        )
         launch = {
-            "requested": requested_agy,
+            "requested": requested_eff,
             "effective": effective,
-            "effective_source": "agy-native-readback" if effective else "not-observed-at-launch",
+            "effective_source": (
+                f"{vendor}-native-readback" if effective else "not-observed-at-launch"
+            ),
             "mismatches": (
                 [
-                    f"{key}: requested {requested_agy[key]!r}, effective {effective.get(key)!r}"
-                    for key in ("model", "effort", "execution_mode")
-                    if effective.get(key) != requested_agy[key]
+                    f"{key}: requested {requested_eff[key]!r}, effective {effective.get(key)!r}"
+                    for key in compare_keys
+                    if effective.get(key) != requested_eff[key]
                 ]
                 if effective
                 else None
@@ -797,19 +811,36 @@ class Native:
             "state": "created",
             "launch_attempt_id": attempt_id,
             "launch": launch,
-            # A Harness metadata name, never a native title.
             "name": creation.get("name") or name or "folded-" + thread.session_id,
-            "title": "harness-metadata",
-            # Only a later reconciled native receipt confirms input.
+            "title": "confirmed" if vendor == "grok" else "harness-metadata",
             "input": "uncertain" if prompt else "not-requested",
             **({"after_create_error": result["reason"]} if failed else {}),
         }
+
+    def _start_agy(
+        self,
+        cwd: str,
+        route: dict,
+        prompt: str,
+        requested: dict,
+        launch_end: float,
+        name: str | None,
+        reservation: str | None,
+    ) -> dict:
+        return self._start_acp("agy", cwd, route, prompt, requested, launch_end, name, reservation)
 
     def _trust_selection(self, vendor: str = "claude") -> str:
         """The configuration directory the launch reads, as Harness selects it."""
         if vendor == "agy":
             home = os.environ.get("HARNESS_AGY_HOME", str(Path.home() / ".gemini"))
             return str(Path(home).expanduser() / "antigravity-cli")
+        if vendor == "grok":
+            home = (
+                os.environ.get("HARNESS_GROK_HOME")
+                or os.environ.get("GROK_HOME")
+                or str(Path.home() / ".grok")
+            )
+            return str(Path(home).expanduser())
         selected = self._claude_config_override or os.environ.get("CLAUDE_CONFIG_DIR")
         return str(Path(selected).resolve() if selected else Path.home().resolve())
 
@@ -819,32 +850,31 @@ class Native:
         """Make sure the provider trusts exactly this canonical cwd before a new worker
         launches. Returns the trust receipt, or raises NotStarted when nothing was written and
         TrustUncertain when a write may have happened."""
-        agy = vendor == "agy"
-        if agy and not self.vendor.trust_apply("agy"):
-            # Harness agy creation re-checks trust and may write it itself, so every agy
-            # create needs the same machine permission as Folded's own write.
+        acp = vendor in {"agy", "grok"}
+        if acp and not self.vendor.trust_apply(vendor):
             raise NotStarted(
                 "approval-needed",
-                "This machine does not enable automatic agy workspace trust, and Harness agy "
-                "creation may write it; nothing ran",
+                f"This machine does not enable automatic {vendor} workspace trust, and Harness "
+                f"{vendor} creation may write it; nothing ran",
             )
-        options = {"vendor": "agy"} if agy else {}
+        options = {"vendor": vendor} if acp else {}
         end = time.monotonic() + 2 * (TRUST_BUDGET + CLEANUP_MARGIN) + 1
         try:
             planned = self.vendor.worker_trust(cwd, timeout=TRUST_BUDGET, end=end, **options)
         except HarnessFailure as exc:
             if exc.reason == "harness-capability-unqualified":
-                if agy:
+                if acp:
                     raise NotStarted(
                         "component-unqualified",
-                        "Harness agy workspace trust is not qualified on this machine; nothing ran",
+                        f"Harness {vendor} workspace trust is not qualified on this machine; "
+                        "nothing ran",
                     ) from None
                 return {"state": "not-checked"}
             raise NotStarted(
                 "unavailable", f"Harness workspace trust check failed ({exc.reason}); nothing ran"
             ) from None
         if planned["status"] != "ok" or planned["cleanup"] != "not_needed":
-            if agy:
+            if acp:
                 raise self._trust_refusal(planned)
             if (
                 planned["status"] == "unavailable"
@@ -853,7 +883,6 @@ class Native:
                 and planned["reason"] == TRUST_INELIGIBLE
                 and planned["data"] == {}
             ):
-                # Ineligible for automatic trust, not trusted: launch exactly as before.
                 return {"state": "not-checked", "reason": TRUST_INELIGIBLE}
             if (
                 planned["status"] == "unavailable"
@@ -865,8 +894,6 @@ class Native:
                 and planned["data"]["observation"]["config_directory"]["path"]
                 == self._trust_selection()
             ):
-                # The exact stored bit was observed true: no write, the unchanged launch, and
-                # Claude's own trust verification still decides.
                 return {
                     "state": "observed-existing",
                     "reason": TRUST_OBSERVED_TOPOLOGY,
@@ -883,15 +910,14 @@ class Native:
         digest = plan["plan_sha256"]
         if not plan["changed"]:
             return {"state": "trusted", "plan_sha256": digest}
-        if not agy and not self.vendor.trust_apply():
+        if not acp and not self.vendor.trust_apply():
             raise NotStarted(
                 "approval-needed",
                 f"Claude does not trust {cwd} yet (plan_sha256 {digest}) and this machine does "
                 "not enable automatic trust. Accept Claude's own trust dialog in that directory "
                 "once, then start again; nothing ran",
             )
-        # An agy correlation is domain-separated from every Claude one.
-        prefix = "agy\0" if agy else ""
+        prefix = f"{vendor}\0" if acp else ""
         if reservation is None:
             correlation = trust_correlation(prefix + "unregistered", str(uuid4()))
         elif nexus_id:
@@ -986,9 +1012,9 @@ class Native:
         """One Harness bus-handle name for a new worker in this directory. Pure: no native
         effect. The reply must be a valid handle, equal to an explicit request byte for
         byte, and bound to Folded's own canonical directory; anything else refuses."""
-        if harness not in {"claude", "codex", "agy"}:
+        if harness not in {"claude", "codex", "agy", "grok"}:
             raise DeliveryError(
-                "invalid-request", "Supported native harnesses are codex, claude and agy"
+                "invalid-request", "Supported native harnesses are codex, claude, agy and grok"
             )
         if requested is not None and not is_handle(requested):
             raise DeliveryError("invalid-name", "A worker name must already be a valid handle")
@@ -1159,8 +1185,10 @@ class Native:
 
     def discover(self, harness: str, options: dict, timeout: float) -> dict:
         """Read-only native session enumeration; never registers, starts, revives or claims."""
-        if harness not in {"claude", "codex", "agy"}:
-            raise DeliveryError("invalid-request", "Discovery harness is claude, codex or agy")
+        if harness not in {"claude", "codex", "agy", "grok"}:
+            raise DeliveryError(
+                "invalid-request", "Discovery harness is claude, codex, agy or grok"
+            )
         try:
             result = self.vendor.sessions(
                 harness, options, deadline=time.monotonic() + timeout + 1.5
@@ -1232,14 +1260,21 @@ class Native:
             )
         raise DeliveryError("unavailable", "Native observation could not confirm it: " + reason)
 
-    def _filter_permissions(self, data: Any) -> None:
+    def _filter_permissions(self, data: Any, vendor: str | None = None) -> None:
         """Gate Fenric availability URLs on the machine profile's fenric_availability feature."""
         if not isinstance(data, dict):
             return
         perms = data.get("permissions")
         if not isinstance(perms, dict):
             return
-        if self.vendor.has_feature("agy", "fenric_availability"):
+        perm_vendor = (
+            vendor
+            if vendor in {"agy", "grok"}
+            else "grok"
+            if perms.get("schema") == "harness.grok-permissions.v1"
+            else "agy"
+        )
+        if self.vendor.has_feature(perm_vendor, "fenric_availability"):
             return
         stripped = False
         requests = perms.get("requests")
@@ -1283,7 +1318,7 @@ class Native:
             # Redaction changed the text the style offsets index; never ship misaligned runs.
             data["style"] = None
             clean["partial"] = True
-        self._filter_permissions(data)
+        self._filter_permissions(data, thread.harness)
         return clean
 
     def _run_locked_control(
@@ -1530,7 +1565,9 @@ class Native:
                     "Check delivery_status before withdrawing and shortening or attaching content.",
                 )
             else:
-                delivery_budget = AGY_DELIVERY_BUDGET if thread.harness == "agy" else NATIVE_BUDGET
+                delivery_budget = (
+                    AGY_DELIVERY_BUDGET if thread.harness in {"agy", "grok"} else NATIVE_BUDGET
+                )
                 result = self._send_harness(
                     thread, route, payload, attempt, started + delivery_budget
                 )
@@ -1546,15 +1583,16 @@ class Native:
         return resume if isinstance(resume, dict) else {}
 
     @classmethod
-    def _preinput_resume_generation(cls, initial: dict | None) -> str | None:
+    def _preinput_resume_generation(cls, initial: dict | None, vendor: str = "agy") -> str | None:
         if not initial:
             return None
         result = initial.get("evidence", {}).get("harness", {})
+        reasons = GROK_PREINPUT_RESUME_REASONS if vendor == "grok" else AGY_PREINPUT_RESUME_REASONS
         if (
             result.get("operation") != "deliver"
             or result.get("status") != "uncertain"
             or result.get("dispatch") != "not_started"
-            or result.get("reason") not in AGY_PREINPUT_RESUME_REASONS
+            or result.get("reason") not in reasons
             or result.get("partial") is not False
             or result.get("truncated") is not False
             or result.get("evidence") != []
@@ -1581,8 +1619,9 @@ class Native:
                 {"fenced": True},
             )
         deadline = time.monotonic() + NATIVE_BUDGET
-        if thread.harness == "agy" and (
-            row["result"] is None or self._preinput_resume_generation(row["result"]) is not None
+        if thread.harness in {"agy", "grok"} and (
+            row["result"] is None
+            or self._preinput_resume_generation(row["result"], thread.harness) is not None
         ):
             # Serialize the provenance check with the original send and other
             # reconcilers so cleanup cannot overwrite a recorded contradiction.
@@ -1603,7 +1642,11 @@ class Native:
             or initial["evidence"].get("preinput_conflict") is True
         ):
             return NativeResult(**initial)
-        generation = self._preinput_resume_generation(initial) if thread.harness == "agy" else None
+        generation = (
+            self._preinput_resume_generation(initial, thread.harness)
+            if thread.harness in {"agy", "grok"}
+            else None
+        )
         try:
             response = self.vendor.call(
                 "reconcile",
@@ -1623,9 +1666,10 @@ class Native:
                     self.machine.finish_attempt(row["key"], conflict.as_dict())
                     return conflict
                 resume = self._resume_evidence(response)
+                expected_reason = f"{thread.harness}-resume-cleanup-observed"
                 if (
                     response["status"] == "ok"
-                    and response["reason"] == "agy-resume-cleanup-observed"
+                    and response["reason"] == expected_reason
                     and response["dispatch"] == "not_started"
                     and response["cleanup"] == "ok"
                     and not (response["partial"] or response["truncated"] or response["evidence"])
@@ -1712,9 +1756,9 @@ class Native:
         reservation: str | None = None,
         nexus_id: str | None = None,
     ) -> dict:
-        if harness not in {"codex", "claude", "agy"}:
+        if harness not in {"codex", "claude", "agy", "grok"}:
             raise NotStarted(
-                "invalid-request", "Supported native harnesses are codex, claude and agy"
+                "invalid-request", "Supported native harnesses are codex, claude, agy and grok"
             )
         try:
             requested = launch_posture(harness, posture)
@@ -1737,7 +1781,7 @@ class Native:
         elif set(route) - {"cwd"}:
             raise NotStarted(
                 "invalid-request",
-                f"{'Claude' if harness == 'claude' else 'agy'} launch route fields are cwd only",
+                f"{'Claude' if harness == 'claude' else harness} launch route fields are cwd only",
             )
         if reservation is not None:
             identifier(reservation)
@@ -1845,12 +1889,14 @@ class Native:
                         else {}
                     ),
                 }
-            elif harness == "agy":
+            elif harness in {"agy", "grok"}:
                 launch_end = time.monotonic() + AGY_LAUNCH_BUDGET
                 # After the reservation claim and before the launch fence, as for Claude.
-                trust = self._trust(cwd, nexus_id, reservation, "agy")
+                trust = self._trust(cwd, nexus_id, reservation, harness)
                 return {
-                    **self._start_agy(cwd, route, prompt, requested, launch_end, name, reservation),
+                    **self._start_acp(
+                        harness, cwd, route, prompt, requested, launch_end, name, reservation
+                    ),
                     "trust": trust,
                 }
             elif harness == "claude":
@@ -1865,7 +1911,8 @@ class Native:
                 }
             else:
                 raise DeliveryError(
-                    "invalid-request", "Supported native harnesses are codex, claude and agy"
+                    "invalid-request",
+                    "Supported native harnesses are codex, claude, agy and grok",
                 )
         except DeliveryError as exc:
             if trust is not None:
@@ -1968,7 +2015,7 @@ class Native:
             if not lock.acquire(timeout=remaining(deadline)):
                 raise DeliveryError("session-busy", "Delivery to this session is in progress")
             try:
-                if thread.harness == "agy":
+                if thread.harness in {"agy", "grok"}:
                     self._stop_agy(worker, thread, deadline)
                 elif thread.harness == "claude":
                     # Stopping never revives: act only on a live process of this exact session.

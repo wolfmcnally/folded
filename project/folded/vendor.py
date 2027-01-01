@@ -56,6 +56,8 @@ REVIVAL_OPERATIONS = {
     "codex": {"deliver", "rename", "compact", "settings_update", "context_usage", "settings_read"},
     # Harness resumes a positively cleaned agy frontend for new input, settings, or compact.
     "agy": {"deliver", "settings_update", "compact"},
+    # Harness resumes a cleaned grok frontend for new input, settings, compact, or rename.
+    "grok": {"deliver", "settings_update", "compact", "rename"},
 }
 # Omitted provider means exactly these two for Folded's evidence callers.
 OMITTED_PROVIDERS = frozenset({"claude", "codex"})
@@ -101,6 +103,7 @@ WORKER_NAME_SOURCES = frozenset({"explicit", "project", "generated"})
 WORKER_TRUST_BYTES = 32768
 WORKER_TRUST_SCHEMA = "harness.worker-trust-plan.v1"
 AGY_TRUST_SCHEMA = "harness.agy-trust-plan.v1"
+GROK_TRUST_SCHEMA = "harness.grok-trust-plan.v1"
 # agy creation (harness.v1 "create" at 67a7677): one durable intent per correlation.
 CREATE_BYTES = 65536
 CREATION_FIELDS = frozenset(
@@ -136,8 +139,11 @@ CORE_ARTIFACT_FILES = frozenset(
     }
 )
 HARNESS_CALL_PATH = Path(__file__).resolve().with_name("harness_call.py")
-# Sibling modules loaded on agy operations.
+# Sibling modules loaded on agy / grok operations.
 AGY_ARTIFACT_FILES = frozenset({"harness_agy.py", "harness_agy_acp.py", "harness_agy_store.py"})
+GROK_ARTIFACT_FILES = frozenset(
+    {"harness_grok.py", "harness_grok_acp.py", "harness_grok_store.py", "harness_agy_acp.py"}
+)
 WORKER_TRUST_PLAN_FIELDS = frozenset(
     {
         "schema",
@@ -360,6 +366,13 @@ def validate_trust_plan(plan: object, cwd: str, vendor: str = "claude") -> None:
     if vendor == "agy":
         schema, filename, key = AGY_TRUST_SCHEMA, "settings.json", ["trustedWorkspaces", cwd]
         valid_before = type(plan["before"]) is bool
+    elif vendor == "grok":
+        schema, filename, key = (
+            GROK_TRUST_SCHEMA,
+            "trusted_folders.toml",
+            ["folders", cwd, "trusted"],
+        )
+        valid_before = type(plan["before"]) is bool
     else:
         schema = WORKER_TRUST_SCHEMA
         filename = ".claude.json"
@@ -493,6 +506,8 @@ class HarnessClient:
             required = {str(entry.relative_to(root)), *CORE_ARTIFACT_FILES}
             if "agy" in vendors:
                 required |= AGY_ARTIFACT_FILES
+            if "grok" in vendors:
+                required |= GROK_ARTIFACT_FILES
             if not isinstance(hashes, dict) or not required <= hashes.keys():
                 raise ValueError
             for relative, digest in hashes.items():
@@ -596,7 +611,11 @@ class HarnessClient:
         available = deadline - time.monotonic()
         if available < 1.1:
             raise HarnessFailure("harness-deadline")
-        limit = AGY_DELIVER_TIMEOUT if operation == "deliver" and target["vendor"] == "agy" else 25
+        limit = (
+            AGY_DELIVER_TIMEOUT
+            if operation == "deliver" and target["vendor"] in {"agy", "grok"}
+            else 25
+        )
         request = {
             "protocol": PROTOCOL,
             "operation": operation,
@@ -965,8 +984,8 @@ class HarnessClient:
         if deadline > end:
             raise HarnessFailure("worker-trust-deadline")
 
-        def agy_shape(result: dict) -> None:
-            """agy keeps data.plan beside the apply's data.trust (harness_agy.py trust)."""
+        def acp_shape(result: dict) -> None:
+            """agy and grok keep data.plan beside the apply's data.trust."""
             data = result["data"]
             if "observation" in data:
                 raise ValueError
@@ -975,10 +994,10 @@ class HarnessClient:
             if dry_run:
                 if set(data) != {"plan"} or result["dispatch"] != "not_started":
                     raise ValueError
-                validate_trust_plan(data["plan"], cwd, "agy")
+                validate_trust_plan(data["plan"], cwd, vendor)
                 return
             if "plan" in data:
-                validate_trust_plan(data["plan"], cwd, "agy")
+                validate_trust_plan(data["plan"], cwd, vendor)
                 if data["plan"]["plan_sha256"] != expected_plan_sha256:
                     raise ValueError
             if result["reason"] == "trust-receipt-exists":
@@ -993,8 +1012,8 @@ class HarnessClient:
 
         def shape(result: dict) -> None:
             self._common_envelope(result)
-            if vendor == "agy":
-                agy_shape(result)
+            if vendor in {"agy", "grok"}:
+                acp_shape(result)
                 return
             data = result["data"]
             if result["status"] != "ok":
@@ -1042,21 +1061,21 @@ class HarnessClient:
         *,
         timeout: float,
         end: float,
+        vendor: str = "agy",
     ) -> dict:
-        """One Harness agy creation with the caller's durable correlation. Harness binds the
-        whole request to that correlation, so the same correlation is never sent with other
-        fields; a started process may have created, so a lost reply is possible. The caller's
-        timeout is capped here, at the process boundary, so time spent before this call shortens
-        the creation budget instead of overrunning the absolute end."""
+        """One Harness ACP creation (`agy` or `grok`) with the caller's durable correlation.
+        Harness binds the whole request to that correlation, so the same correlation is never sent
+        with other fields; a started process may have created, so a lost reply is possible."""
         now = time.monotonic()
         timeout = min(timeout, end - now - CLEANUP_MARGIN)
         if timeout < 2:
             raise HarnessFailure("create-deadline")
-        command = self._command("agy", "create")
-        request = {
+        command = self._command(vendor, "create")
+        expected_requested: dict[str, Any] = {"model": model, "effort": effort}
+        request: dict[str, Any] = {
             "protocol": PROTOCOL,
             "operation": "create",
-            "target": {"vendor": "agy"},
+            "target": {"vendor": vendor},
             "correlation": correlation,
             "timeout_seconds": timeout,
             "max_bytes": CREATE_BYTES,
@@ -1064,8 +1083,10 @@ class HarnessClient:
             "managed_directory": cwd,
             "model": model,
             "effort": effort,
-            "execution_mode": "auto",
         }
+        if vendor == "agy":
+            request["execution_mode"] = "auto"
+            expected_requested["execution_mode"] = "auto"
         if name is not None:
             request["name"] = name
         if prompt:
@@ -1085,8 +1106,6 @@ class HarnessClient:
             if not isinstance(creation, dict) or creation.get("state") not in CREATION_STATES:
                 raise ValueError
             if set(creation) == INCOMPLETE_CREATION_FIELDS:
-                # The producer's repeated-correlation reply before its receipt exists: possible,
-                # never an identity.
                 if (
                     result["status"] == "ok"
                     or creation["state"] != "possible"
@@ -1104,8 +1123,7 @@ class HarnessClient:
                 raise ValueError
             if (
                 creation["cwd"] != cwd
-                or creation["requested_settings"]
-                != {"model": model, "effort": effort, "execution_mode": "auto"}
+                or creation["requested_settings"] != expected_requested
                 or type(creation["reconciled"]) is not bool
                 or not (
                     creation["native_settings"] is None

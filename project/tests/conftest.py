@@ -123,6 +123,9 @@ _HARNESS_STUB_FILES = (
     "harness_agy.py",
     "harness_agy_acp.py",
     "harness_agy_store.py",
+    "harness_grok.py",
+    "harness_grok_acp.py",
+    "harness_grok_store.py",
     "requirements.txt",
 )
 _BASE_ARTIFACT_HASHES = {

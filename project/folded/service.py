@@ -555,7 +555,7 @@ class Service:
                     nexus_id=nexus_id,
                 )
         reply_timeout = 30
-        if operation == "native.deliver" and thread.harness == "agy":
+        if operation == "native.deliver" and thread.harness in {"agy", "grok"}:
             reply_timeout = LOOKUP_WAIT + AGY_DELIVERY_BUDGET + CLEANUP_MARGIN
         return rpc(
             self.machine.node(nexus_id, thread.machine_id),
@@ -726,8 +726,10 @@ class Service:
             raise DeliveryError("invalid-request", "Evidence max_bytes must be 8192..262144")
         options: dict[str, Any] = {"timeout_seconds": float(timeout), "max_bytes": max_bytes}
         if args.get("harness") is not None:
-            if args["harness"] not in {"claude", "codex", "agy"}:
-                raise DeliveryError("invalid-request", "Evidence harness is claude, codex or agy")
+            if args["harness"] not in {"claude", "codex", "agy", "grok"}:
+                raise DeliveryError(
+                    "invalid-request", "Evidence harness is claude, codex, agy or grok"
+                )
             options["harness"] = args["harness"]
         if args.get("components") is not None:
             components = args["components"]
@@ -759,7 +761,9 @@ class Service:
                 "invalid-request", "Unknown update fields: " + ", ".join(sorted(unknown))
             )
         if args.get("harness") not in UPDATABLE_HARNESSES:
-            raise DeliveryError("invalid-request", "An update needs harness claude, codex or agy")
+            raise DeliveryError(
+                "invalid-request", "An update needs harness claude, codex, agy or grok"
+            )
         components = args.get("components")
         if components is not None and components != ["cli"]:
             raise DeliveryError(
@@ -1126,7 +1130,7 @@ class Service:
             result.pop("members", None)
         elif operation == "native.activity" and isinstance(result.get("data"), dict):
             target_thread = Thread(**identity["address"])
-            if target_thread.harness == "agy":
+            if target_thread.harness in {"agy", "grok"}:
                 act = result["data"].get("activity")
                 act_state = act.get("state") if isinstance(act, dict) else None
                 key = (nexus_id, target_thread.session_id)
@@ -1148,7 +1152,7 @@ class Service:
     ) -> None:
         """Push deduplicated Fenric approval URLs to registered coordinators (inbox + webhook)."""
         if (
-            thread.harness != "agy"
+            thread.harness not in {"agy", "grok"}
             or not isinstance(permissions, dict)
             or permissions.get("resolution") != "external-operator-channel"
         ):
@@ -1199,6 +1203,7 @@ class Service:
                 "expires_at_ms": avail.get("expires_at_ms"),
                 "host_label": avail.get("host_label"),
                 "auto_review": row.get("auto_review"),
+                "tool_meta": row.get("tool_meta"),
             }
             body = (
                 f"Worker {handle or thread.session_id} is awaiting operator approval via Fenric.\n"
@@ -1948,7 +1953,7 @@ class Service:
             _require(args, "route")
             return self.native.probe(thread, args["route"]).as_dict()
         delivery_checks_deadline = None
-        if operation == "native.deliver" and thread.harness == "agy":
+        if operation == "native.deliver" and thread.harness in {"agy", "grok"}:
             # All existing identity and reservation reads share the window reserved for
             # them by the origin so they cannot consume the Harness delivery budget.
             delivery_checks_deadline = time.monotonic() + LOOKUP_WAIT
@@ -1962,9 +1967,10 @@ class Service:
             diagnostic_deadline = time.monotonic() + timeout
         control_end = None
         if operation == "native.cancel":
-            if thread.harness != "agy":
+            if thread.harness not in {"agy", "grok"}:
                 raise DeliveryError(
-                    "invalid-request", "Active-turn cancellation is available for agy sessions only"
+                    "invalid-request",
+                    "Active-turn cancellation is available for agy and grok sessions only",
                 )
             timeout, max_bytes = self._cancel_options(
                 {key: value for key, value in args.items() if key != "address"},
@@ -2273,7 +2279,7 @@ class Service:
                 addr = started_named.get("address")
                 if (
                     isinstance(addr, dict)
-                    and addr.get("harness") == "agy"
+                    and addr.get("harness") in {"agy", "grok"}
                     and isinstance(addr.get("session_id"), str)
                 ):
                     self._active_agy_approvals.add((identifier(nexus_id), addr["session_id"]))
@@ -2375,16 +2381,18 @@ class Service:
                 {key: v for key, v in args.items() if key != "value"},
                 CANCEL_FIELDS,
             )
-            if isinstance(value, dict) and value.get("harness") not in {None, "agy"}:
+            if isinstance(value, dict) and value.get("harness") not in {None, "agy", "grok"}:
                 raise DeliveryError(
-                    "invalid-request", "Active-turn cancellation is available for agy sessions only"
+                    "invalid-request",
+                    "Active-turn cancellation is available for agy and grok sessions only",
                 )
             self._adopt(store, nexus_id, value)
             endpoint = store.lookup(value)
             thread = address(endpoint["address"])
-            if not isinstance(thread, Thread) or thread.harness != "agy":
+            if not isinstance(thread, Thread) or thread.harness not in {"agy", "grok"}:
                 raise DeliveryError(
-                    "invalid-request", "Active-turn cancellation is available for agy sessions only"
+                    "invalid-request",
+                    "Active-turn cancellation is available for agy and grok sessions only",
                 )
             return self._node(
                 nexus_id,
@@ -2740,20 +2748,23 @@ class Service:
             self._poll_fenric_approvals(work)
 
     def _poll_fenric_approvals(self, work: list[tuple[tuple, Any, Thread]]) -> None:
-        """Periodically observe active local agy workers when fenric_availability is qualified."""
-        if not self._active_agy_approvals or not self.native.vendor.has_feature(
-            "agy", "fenric_availability"
-        ):
+        """Periodically observe active local agy/grok workers when fenric_availability holds."""
+        if not self._active_agy_approvals:
             return
         now = self._clock()
         probed = 0
         for (nexus_id, _), store, thread in work:
             if self.stopping.is_set() or probed >= 2:
                 return
-            if thread.harness != "agy" or thread.machine_id != self.machine.machine_id:
+            if (
+                thread.harness not in {"agy", "grok"}
+                or thread.machine_id != self.machine.machine_id
+            ):
                 continue
             key = (nexus_id, thread.session_id)
             if key not in self._active_agy_approvals:
+                continue
+            if not self.native.vendor.has_feature(thread.harness, "fenric_availability"):
                 continue
             if now < self._approval_probe_next.get(key, 0.0):
                 continue
@@ -2858,15 +2869,15 @@ class Service:
                 )
 
     def _dispatch_pending(self, store: Any, endpoint: dict, thread: Thread) -> None:
-        agy = thread.harness == "agy"
-        if agy and (
+        acp = thread.harness in {"agy", "grok"}
+        if acp and (
             thread in self._agy_deliveries or len(self._agy_deliveries) >= AGY_DELIVERY_SLOTS
         ):
             return
         pending_key = (store.nexus_id, canonical_address(thread))
         if not store.inbox(thread, limit=1) or not self._due(pending_key):
             return
-        if agy:
+        if acp:
             self._active_agy_approvals.add((store.nexus_id, thread.session_id))
             future = self._agy_executor.submit(self._deliver_pending, store, endpoint, thread)
             self._agy_deliveries[thread] = (store.nexus_id, future)

@@ -6,21 +6,21 @@ The product is Folded Space. The Python package and CLI are `folded`. The ChatGP
 
 ## Prerequisites and supported environments
 
-`folded` `0.3.2` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
+`folded` `0.4.0` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
 
 | Requirement | Details |
 |---|---|
 | Operating system | Unix environment with native Unix sockets. Qualified on macOS arm64; Linux and Windows are not qualified. |
 | Python and `uv` | `uv` `>= 0.9.26` and managed Python `3.11` (`project/.python-version`; runtime requires Python `>= 3.11`). |
 | Optional manual build tools | `mdbook` `0.4.50` and `mdbook-admonish` `1.19.0` (provisioned locally with `./bin/docs setup` using Rust `1.91.1`, or already present on `PATH`). |
-| Optional native worker adapter | Separate local checkout of [Harness `v0.2.1`](https://github.com/wolfmcnally/harness/releases/tag/v0.2.1) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex` and/or `agy`). Not needed for the disposable walkthroughs. |
+| Optional native worker adapter | Separate local checkout of [Harness `v0.3.0`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.0) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex`, `agy` and/or `grok`). Not needed for the disposable walkthroughs. |
 
 ## Source checkout setup and offline verification
 
 Clone the repository, provision the isolated virtual environment in `project/.venv`, and verify the CLI and disposable loopback walkthrough:
 
 ```sh
-git clone --branch v0.3.2 https://github.com/wolfmcnally/folded.git
+git clone --branch v0.4.0 https://github.com/wolfmcnally/folded.git
 ```
 
 ```sh
@@ -59,12 +59,12 @@ To exercise offline wheel packaging, restart recovery and synthetic diagnostics,
 
 ## Optional Harness setup for real native workers
 
-Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`) requires a separate local [Harness `v0.2.1`](https://github.com/wolfmcnally/harness/releases/tag/v0.2.1) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
+Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`, `grok`) requires a separate local [Harness `v0.3.0`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.0) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
 
-1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.2.1` to commit `7540581328e5d64117507e250bf8913743c8f340`.
+1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.3.0` to commit `de359224ad2cf39f261f33efd6deba81f258a8be`.
 
 ```sh
-git clone --branch v0.2.1 https://github.com/wolfmcnally/harness.git
+git clone --branch v0.3.0 https://github.com/wolfmcnally/harness.git
 ```
 
 ```sh
@@ -74,7 +74,7 @@ cd harness
 Verify the release commit before installing. A mismatch must stop setup:
 
 ```sh
-test "$(git rev-parse HEAD)" = "7540581328e5d64117507e250bf8913743c8f340" && ./bin/setup
+test "$(git rev-parse HEAD)" = "de359224ad2cf39f261f33efd6deba81f258a8be" && ./bin/setup
 ```
 
 2. Run Harness's offline smoke and artifact-hash check from the Harness checkout root:
@@ -91,7 +91,7 @@ Record the reported `python` path and `artifacts_sha256` map, and compute `pytho
 - `python` and `python_sha256`: absolute path and SHA-256 of `<harness-checkout>/project/.venv/bin/python`
 - `root`: absolute path to `<harness-checkout>/project`
 - `entrypoint`: absolute path to `<harness-checkout>/project/harness` (still required and hashed in `sha256` even though Folded never executes it directly)
-- `sha256`: map of relative paths under `root` to SHA-256 digests, including `harness`, `requirements.txt`, the twelve core modules (`harness_library.py`, `harness_runtime.py`, `harness_api.py`, `harness_core.py`, `harness_worker.py`, `harness_storage.py`, `harness_providers.py`, `harness_controls.py`, `harness_maintenance.py`, `harness_proxy.py`, `harness_lock.py`), and the three `agy` modules (`harness_agy.py`, `harness_agy_acp.py`, `harness_agy_store.py`) whenever `agy` operations are enabled
+- `sha256`: map of relative paths under `root` to SHA-256 digests, including `harness`, `requirements.txt`, the twelve core modules (`harness_library.py`, `harness_runtime.py`, `harness_api.py`, `harness_core.py`, `harness_worker.py`, `harness_storage.py`, `harness_providers.py`, `harness_controls.py`, `harness_maintenance.py`, `harness_proxy.py`, `harness_lock.py`), the three `agy` modules (`harness_agy.py`, `harness_agy_acp.py`, `harness_agy_store.py`) whenever `agy` operations are enabled, and the `grok` modules (`harness_grok.py`, `harness_grok_acp.py`, `harness_grok_store.py`, `harness_agy_acp.py`) whenever `grok` operations are enabled
 - `qualified_operations`: per-vendor lists of operations you have actually qualified on that host (for example `observe`, `deliver`, `reconcile`, `trace`, `snapshot`, `sessions`, `activity`, `inventory`, `release_check`, `quiescence`, `maintenance_plan`, `worker_name`, `worker_trust`, `daemon_ensure`, `create`, `stop`, `cancel`)
 - `qualified_features`: per-vendor lists of qualified features (such as `shared_revival`, `keyset_sessions`, `trust_apply`, `attach_snapshot`, `transcript_reads`)
 
