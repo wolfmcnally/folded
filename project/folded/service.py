@@ -40,6 +40,7 @@ from folded.model import (
     MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_MESSAGE_ATTACHMENT_BYTES,
+    UPDATABLE_HARNESSES,
     Coordinator,
     DeliveryError,
     Envelope,
@@ -756,8 +757,8 @@ class Service:
             raise DeliveryError(
                 "invalid-request", "Unknown update fields: " + ", ".join(sorted(unknown))
             )
-        if args.get("harness") not in {"claude", "codex"}:
-            raise DeliveryError("invalid-request", "An update needs harness claude or codex")
+        if args.get("harness") not in UPDATABLE_HARNESSES:
+            raise DeliveryError("invalid-request", "An update needs harness claude, codex or agy")
         components = args.get("components")
         if components is not None and components != ["cli"]:
             raise DeliveryError(

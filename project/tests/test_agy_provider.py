@@ -780,10 +780,16 @@ def test_unqualified_agy_surfaces_refuse_before_harness(host):
     )
 
 
-def test_an_agy_update_refuses_before_any_harness_process():
-    fields = frozenset({"harness", "dry_run"})
-    ended = outcome(lambda: Service._update_options({"harness": "agy", "dry_run": True}, fields))
-    assert ended == ("DeliveryError", "invalid-request"), "AGY_UPDATE_ACCEPTED"
+def test_an_agy_update_options_accept_cli_and_refuse_daemon():
+    fields = frozenset({"harness", "dry_run", "components"})
+    parsed = Service._update_options({"harness": "agy", "dry_run": True}, fields)
+    assert parsed["harness"] == "agy" and parsed["dry_run"] is True
+    ended = outcome(
+        lambda: Service._update_options(
+            {"harness": "agy", "dry_run": True, "components": ["daemon"]}, fields
+        )
+    )
+    assert ended == ("DeliveryError", "component-unqualified"), "AGY_DAEMON_UPDATE_ACCEPTED"
 
 
 def test_agy_settings_and_compact_may_mutate_and_reads_do_not():

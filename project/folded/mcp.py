@@ -101,7 +101,7 @@ PARAMETER_DESCRIPTIONS: dict[str, str] = {
 }
 TOOL_PARAMETER_DESCRIPTIONS: dict[tuple[str, str], str] = {
     ("provider_update", "machine_id"): "The exact MachineID whose provider CLI to update.",
-    ("provider_update", "harness"): "The one provider to update: claude or codex.",
+    ("provider_update", "harness"): "The one provider to update: claude, codex or agy.",
     ("provider_update", "dry_run"): (
         "Required. true reads local help, version and metadata only and changes nothing; "
         "false runs the native CLI updater once."
@@ -350,7 +350,7 @@ def create_mcp(client: Client) -> MCPServer:
     server = FoldedSpace(
         "folded-space",
         title="FoldedSpace",
-        version="0.3.0",
+        version="0.3.1",
         extensions=[CoordinatorEvents(client)],
         middleware=[event_capability],
         instructions=(
