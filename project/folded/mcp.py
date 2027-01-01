@@ -350,7 +350,7 @@ def create_mcp(client: Client) -> MCPServer:
     server = FoldedSpace(
         "folded-space",
         title="FoldedSpace",
-        version="0.2.2",
+        version="0.3.0",
         extensions=[CoordinatorEvents(client)],
         middleware=[event_capability],
         instructions=(
@@ -993,7 +993,7 @@ def create_mcp(client: Client) -> MCPServer:
     async def provider_update(
         nexus_id: str,
         machine_id: str,
-        harness: Literal["claude", "codex"],
+        harness: Literal["claude", "codex", "agy"],
         dry_run: StrictBool,
         components: list[Literal["cli"]] | None = None,
         expected_executable: str | None = None,

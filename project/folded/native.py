@@ -348,7 +348,7 @@ class CodexConnection:
             self.request(
                 "initialize",
                 {
-                    "clientInfo": {"name": "folded", "version": "0.2.2"},
+                    "clientInfo": {"name": "folded", "version": "0.3.0"},
                     "capabilities": {"experimentalApi": True},
                 },
             )
@@ -398,7 +398,11 @@ class Native:
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         # One provider update at a time per vendor on this machine; a second caller refuses.
-        self._update_locks = {"claude": threading.Lock(), "codex": threading.Lock()}
+        self._update_locks = {
+            "claude": threading.Lock(),
+            "codex": threading.Lock(),
+            "agy": threading.Lock(),
+        }
         self.vendor = HarnessClient(machine.root, claude_config=claude_config)
         self.launches = LaunchJournal(machine.root, machine.machine_id)
 
@@ -1228,6 +1232,26 @@ class Native:
             )
         raise DeliveryError("unavailable", "Native observation could not confirm it: " + reason)
 
+    def _filter_permissions(self, data: Any) -> None:
+        """Gate Fenric availability URLs on the machine profile's fenric_availability feature."""
+        if not isinstance(data, dict):
+            return
+        perms = data.get("permissions")
+        if not isinstance(perms, dict):
+            return
+        if self.vendor.has_feature("agy", "fenric_availability"):
+            return
+        stripped = False
+        requests = perms.get("requests")
+        if isinstance(requests, list):
+            for row in requests:
+                if isinstance(row, dict) and "availability" in row:
+                    row.pop("availability", None)
+                    stripped = True
+        if perms.get("resolution") == "external-operator-channel" or stripped:
+            perms["resolution"] = "unavailable"
+            perms["reason"] = "fenric-availability-unqualified"
+
     def diagnostic(
         self, operation: str, thread: Thread, route: dict, *, deadline: float, **options: Any
     ) -> dict:
@@ -1259,6 +1283,7 @@ class Native:
             # Redaction changed the text the style offsets index; never ship misaligned runs.
             data["style"] = None
             clean["partial"] = True
+        self._filter_permissions(data)
         return clean
 
     def _run_locked_control(
@@ -1348,6 +1373,7 @@ class Native:
         except HarnessFailure as exc:
             return evidence_failure(exc.reason, exc.details)
         result = scrubbed(result)
+        self._filter_permissions(result.get("data"))
         return {key: result[key] for key in (*CONTROL_RESULT_FIELDS, "consumer_process")}
 
     def update_busy(self, harness: str) -> threading.Lock | None:
@@ -1379,6 +1405,7 @@ class Native:
                 ),
             }
         result = scrubbed(result)
+        self._filter_permissions(result.get("data"))
         return {key: result[key] for key in (*CONTROL_RESULT_FIELDS, "consumer_process")}
 
     def rename_qualified(self, harness: str) -> HarnessFailure | None:

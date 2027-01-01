@@ -50,6 +50,7 @@ from folded.model import (
     canonical,
     identifier,
     retention_cutoff,
+    utc_now,
 )
 from folded.native import (
     AGY_DELIVERY_BUDGET,
@@ -433,6 +434,8 @@ class Service:
         self._last_sweep: dict[str, dict[str, Any]] = {}
         self._machine_retention_next: float = 0.0
         self._machine_last_sweep: dict[str, Any] | None = None
+        self._notified_approvals: set[tuple[str, str, str]] = set()
+        self._approval_probe_next: dict[tuple[str, str], float] = {}
         self.log_manager: BoundedLogManager | None = None
 
     def _nexus_info(self, row: dict) -> dict:
@@ -1119,7 +1122,90 @@ class Service:
                 "consumer_process": result.get("consumer_process"),
             }
             result.pop("members", None)
+        elif operation == "native.activity" and isinstance(result.get("data"), dict):
+            self._notify_fenric_availability(
+                nexus_id,
+                Thread(**identity["address"]),
+                result["data"].get("permissions"),
+                handle=identity.get("handle"),
+            )
         return result
+
+    def _notify_fenric_availability(
+        self, nexus_id: str, thread: Thread, permissions: Any, *, handle: str | None = None
+    ) -> None:
+        """Push deduplicated Fenric approval URLs to registered coordinators (inbox + webhook)."""
+        if (
+            thread.harness != "agy"
+            or not isinstance(permissions, dict)
+            or permissions.get("resolution") != "external-operator-channel"
+        ):
+            return
+        requests = permissions.get("requests")
+        if not isinstance(requests, list) or not requests:
+            return
+        try:
+            nexus = self.machine.nexus(nexus_id)
+            if not nexus.get("path"):
+                return
+            store = self.machine.store(nexus_id)
+        except DeliveryError:
+            return
+        coordinators = [
+            Coordinator(row["address"]["endpoint_id"])
+            for row in store.participants()
+            if isinstance(row.get("address"), dict) and "endpoint_id" in row["address"]
+        ]
+        if not coordinators:
+            return
+        for row in requests:
+            if not isinstance(row, dict):
+                continue
+            avail = row.get("availability")
+            if (
+                not isinstance(avail, dict)
+                or avail.get("schema") != "fenric.availability.v1"
+                or not isinstance(avail.get("url"), str)
+                or not avail["url"].startswith("https://")
+                or not isinstance(avail.get("interaction_id"), str)
+                or not avail["interaction_id"]
+            ):
+                continue
+            dedupe_key = (nexus_id, thread.session_id, avail["interaction_id"])
+            if dedupe_key in self._notified_approvals:
+                continue
+            if len(self._notified_approvals) >= 1024:
+                self._notified_approvals.clear()
+            self._notified_approvals.add(dedupe_key)
+            payload = {
+                "schema": "fenric.availability.v1",
+                "worker_handle": handle,
+                "address": thread.as_dict(),
+                "request_id": row.get("request_id"),
+                "interaction_id": avail["interaction_id"],
+                "url": avail["url"],
+                "expires_at_ms": avail.get("expires_at_ms"),
+                "host_label": avail.get("host_label"),
+                "auto_review": row.get("auto_review"),
+            }
+            body = (
+                f"Worker {handle or thread.session_id} is awaiting operator approval via Fenric.\n"
+                f"Open in browser: {avail['url']}\n" + canonical(payload)
+            )
+            for coord in coordinators:
+                try:
+                    envelope = Envelope(
+                        nexus_id=nexus_id,
+                        sender=thread,
+                        to=coord,
+                        body=body,
+                        sent_at=utc_now(),
+                        nonce=str(uuid4()),
+                        topic="approvals/fenric",
+                    )
+                    store.accept(envelope)
+                except DeliveryError:
+                    pass
 
     @staticmethod
     def _discover_options(args: dict) -> tuple[dict, float]:
@@ -2630,6 +2716,40 @@ class Service:
                 work.append(((store.nexus_id, canonical_address(thread)), store, thread))
         if not self.stopping.is_set():
             self._reconcile_due(work)
+        if not self.stopping.is_set():
+            self._poll_fenric_approvals(work)
+
+    def _poll_fenric_approvals(self, work: list[tuple[tuple, Any, Thread]]) -> None:
+        """Periodically observe local managed agy workers when fenric_availability is qualified."""
+        if not self.native.vendor.has_feature("agy", "fenric_availability"):
+            return
+        now = self._clock()
+        for (nexus_id, _), store, thread in work:
+            if self.stopping.is_set():
+                return
+            if thread.harness != "agy" or thread.machine_id != self.machine.machine_id:
+                continue
+            key = (nexus_id, thread.session_id)
+            if now < self._approval_probe_next.get(key, 0.0):
+                continue
+            self._approval_probe_next[key] = now + 5.0
+            try:
+                endpoint = store.lookup(thread.as_dict())
+                obs = self.native.diagnostic(
+                    "observe",
+                    thread,
+                    endpoint["route"],
+                    deadline=time.monotonic() + 2.0,
+                )
+                if obs.get("status") == "ok" and isinstance(obs.get("data"), dict):
+                    self._notify_fenric_availability(
+                        nexus_id,
+                        thread,
+                        obs["data"].get("permissions"),
+                        handle=endpoint.get("handle"),
+                    )
+            except DeliveryError:
+                pass
 
     @staticmethod
     def _rotation(keys: list[tuple], cursor: tuple | None) -> list[tuple]:

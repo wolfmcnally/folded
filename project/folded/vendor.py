@@ -54,8 +54,8 @@ RENAME_MAX_TIMEOUT = 25.0
 REVIVAL_OPERATIONS = {
     "claude": {"deliver", "rename", "compact"},
     "codex": {"deliver", "rename", "compact", "settings_update", "context_usage", "settings_read"},
-    # Harness resumes a positively cleaned agy frontend only for new input or settings.
-    "agy": {"deliver", "settings_update"},
+    # Harness resumes a positively cleaned agy frontend for new input, settings, or compact.
+    "agy": {"deliver", "settings_update", "compact"},
 }
 # Omitted provider means exactly these two for Folded's evidence callers.
 OMITTED_PROVIDERS = frozenset({"claude", "codex"})

@@ -7,6 +7,7 @@ successor eaa6530) native-current-v2 creation, deliver, reconcile and stop envel
 harness_agy.py trust, whose apply keeps data.plan beside data.trust."""
 
 import asyncio
+import copy
 import hashlib
 import json
 import threading
@@ -1316,3 +1317,101 @@ def test_client_session_cancel_uses_outlasting_timeout_and_returns_lost_reply_co
         cancelled.get("operation"),
     ) == ("uncertain", "possible", "cancel-reply-lost", "cancel"), "CANCEL_LOST_REPLY_NOT_CONTRACT"
     contracts.SessionCancel.model_validate(cancelled)
+
+
+def test_agy_fenric_availability_gating_push_notification_and_update_revival(host):
+    from folded.model import UPDATABLE_HARNESSES, Coordinator
+    from folded.vendor import REVIVAL_OPERATIONS
+
+    assert "agy" in UPDATABLE_HARNESSES
+    assert "compact" in REVIVAL_OPERATIONS["agy"]
+
+    nexus = host.machine.host("fenric-push")["id"]
+    store = host.machine.store(nexus)
+    coord = Coordinator("33333333-3333-4333-8333-333333333333")
+    store.register(coord, "chief")
+    worker = thread(host)
+    store.register(worker, "agy-w", {"cwd": host.cwd})
+    service = Service(host.machine, host.native)
+
+    perms_with_fenric = {
+        "schema": "harness.agy-permissions.v1",
+        "session_id": SESSION,
+        "generation": "gen-1",
+        "state": "observed",
+        "observed_count": 1,
+        "omitted_count": 0,
+        "requests": [
+            {
+                "request_id": 7,
+                "request_sha256": "a" * 64,
+                "action_complete": True,
+                "auto_review": {"decision": "escalate", "reason": "outside-workspace"},
+                "availability": {
+                    "schema": "fenric.availability.v1",
+                    "interaction_id": "int-123",
+                    "url": "https://fenric.tail.ts.net/d/abc123",
+                    "expires_at_ms": 1999999999000,
+                    "host_label": "MAIN",
+                },
+            }
+        ],
+        "resolution": "external-operator-channel",
+        "reason": "fenric-remote-available",
+        "observed_at": "2026-12-31T00:00:00Z",
+    }
+    host.replies(
+        activity=reply(
+            data={
+                "exists": True,
+                "session_id": SESSION,
+                "activity": {"state": "awaiting_approval"},
+                "permissions": perms_with_fenric,
+            }
+        )
+    )
+    # Without fenric_availability qualified, availability URL is stripped and resolution degrades.
+    stripped = service.call("session.activity", {"value": "agy-w"}, nexus)
+    assert stripped["data"]["permissions"]["resolution"] == "unavailable"
+    assert stripped["data"]["permissions"]["reason"] == "fenric-availability-unqualified"
+    assert "availability" not in stripped["data"]["permissions"]["requests"][0]
+    assert store.inbox(coord) == []
+
+    # With fenric_availability qualified, URL is preserved and pushed once to coordinator inbox.
+    profile_path = host.machine.root / "harness.json"
+    profile = json.loads(profile_path.read_text())
+    profile["qualified_features"]["agy"].append("fenric_availability")
+    profile_path.write_text(json.dumps(profile))
+    observed = service.call("session.activity", {"value": "agy-w"}, nexus)
+    assert observed["data"]["permissions"]["resolution"] == "external-operator-channel"
+    assert (
+        observed["data"]["permissions"]["requests"][0]["availability"]["url"]
+        == "https://fenric.tail.ts.net/d/abc123"
+    )
+    inbox = store.inbox(coord)
+    assert len(inbox) == 1
+    assert inbox[0]["envelope"]["topic"] == "approvals/fenric"
+    assert "https://fenric.tail.ts.net/d/abc123" in inbox[0]["envelope"]["body"]
+
+    # Repeated observation of the same interaction_id does not duplicate the push.
+    service.call("session.activity", {"value": "agy-w"}, nexus)
+    assert len(store.inbox(coord)) == 1
+
+    # Proactive tick() pushes a newly observed interaction_id to the coordinator inbox.
+    perms_second = copy.deepcopy(perms_with_fenric)
+    perms_second["requests"][0]["availability"]["interaction_id"] = "int-456"
+    perms_second["requests"][0]["availability"]["url"] = "https://fenric.tail.ts.net/d/def456"
+    host.replies(
+        observe=reply(
+            data={
+                "exists": True,
+                "session_id": SESSION,
+                "activity": {"state": "awaiting_approval"},
+                "permissions": perms_second,
+            }
+        )
+    )
+    service.tick()
+    inbox2 = store.inbox(coord)
+    assert len(inbox2) == 2
+    assert "https://fenric.tail.ts.net/d/def456" in inbox2[1]["envelope"]["body"]

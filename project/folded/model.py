@@ -14,7 +14,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 HARNESSES = ("claude", "codex", "agy")
-UPDATABLE_HARNESSES = ("claude", "codex")
+UPDATABLE_HARNESSES = ("claude", "codex", "agy")
 COMPONENTS = ("cli", "daemon", "desktop")
 AGY_PREINPUT_RESUME_REASONS = frozenset({"agy-startup-uncertain", "agy-native-deadline"})
 

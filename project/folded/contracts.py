@@ -748,7 +748,9 @@ class Stopped(Record):
 
 class PermissionsObservation(HarnessObject):
     """Read-only agy pending native permission queue (harness.agy-permissions.v1).
-    Inspection only: Folded and Harness never approve or deny native permission requests."""
+    Folded never approves or denies native permission requests; when Fenric is
+    configured and qualified (fenric_availability), requests may include a direct
+    authenticated operator URL (resolution: external-operator-channel)."""
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
@@ -765,7 +767,11 @@ class PermissionsObservation(HarnessObject):
     observed_at: str | None = None
     resolution: str | None = Field(
         default=None,
-        description="Always unavailable; Folded exposes no permission approval or denial route.",
+        description=(
+            "unavailable when no external operator channel is active, or "
+            "external-operator-channel when Fenric exposes an authenticated URL. "
+            "Folded exposes no permission approval or denial tool."
+        ),
     )
     reason: str | None = None
 
