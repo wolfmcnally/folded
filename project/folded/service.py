@@ -436,6 +436,7 @@ class Service:
         self._machine_retention_next: float = 0.0
         self._machine_last_sweep: dict[str, Any] | None = None
         self._notified_approvals: set[tuple[str, str, str]] = set()
+        self._active_agy_approvals: set[tuple[str, str]] = set()
         self._approval_probe_next: dict[tuple[str, str], float] = {}
         self.log_manager: BoundedLogManager | None = None
 
@@ -1124,9 +1125,19 @@ class Service:
             }
             result.pop("members", None)
         elif operation == "native.activity" and isinstance(result.get("data"), dict):
+            target_thread = Thread(**identity["address"])
+            if target_thread.harness == "agy":
+                act = result["data"].get("activity")
+                act_state = act.get("state") if isinstance(act, dict) else None
+                key = (nexus_id, target_thread.session_id)
+                if act_state in {"executing", "awaiting_approval"}:
+                    self._active_agy_approvals.add(key)
+                else:
+                    self._active_agy_approvals.discard(key)
+                    self._approval_probe_next.pop(key, None)
             self._notify_fenric_availability(
                 nexus_id,
-                Thread(**identity["address"]),
+                target_thread,
                 result["data"].get("permissions"),
                 handle=identity.get("handle"),
             )
@@ -2258,7 +2269,15 @@ class Service:
                     raise DeliveryError(
                         "invalid-request", "Registering a new worker requires a NexusID"
                     )
-                return self._start_named(identifier(nexus_id), args)
+                started_named = self._start_named(identifier(nexus_id), args)
+                addr = started_named.get("address")
+                if (
+                    isinstance(addr, dict)
+                    and addr.get("harness") == "agy"
+                    and isinstance(addr.get("session_id"), str)
+                ):
+                    self._active_agy_approvals.add((identifier(nexus_id), addr["session_id"]))
+                return started_named
             _require(args, "harness", "cwd")
             if not isinstance(args.get("route", {}), dict):
                 raise DeliveryError("invalid-request", "Worker route must be a JSON object")
@@ -2721,19 +2740,25 @@ class Service:
             self._poll_fenric_approvals(work)
 
     def _poll_fenric_approvals(self, work: list[tuple[tuple, Any, Thread]]) -> None:
-        """Periodically observe local managed agy workers when fenric_availability is qualified."""
-        if not self.native.vendor.has_feature("agy", "fenric_availability"):
+        """Periodically observe active local agy workers when fenric_availability is qualified."""
+        if not self._active_agy_approvals or not self.native.vendor.has_feature(
+            "agy", "fenric_availability"
+        ):
             return
         now = self._clock()
+        probed = 0
         for (nexus_id, _), store, thread in work:
-            if self.stopping.is_set():
+            if self.stopping.is_set() or probed >= 2:
                 return
             if thread.harness != "agy" or thread.machine_id != self.machine.machine_id:
                 continue
             key = (nexus_id, thread.session_id)
+            if key not in self._active_agy_approvals:
+                continue
             if now < self._approval_probe_next.get(key, 0.0):
                 continue
             self._approval_probe_next[key] = now + 5.0
+            probed += 1
             try:
                 endpoint = store.lookup(thread.as_dict())
                 obs = self.native.diagnostic(
@@ -2743,14 +2768,23 @@ class Service:
                     deadline=time.monotonic() + 2.0,
                 )
                 if obs.get("status") == "ok" and isinstance(obs.get("data"), dict):
+                    act = obs["data"].get("activity")
+                    act_state = act.get("state") if isinstance(act, dict) else None
+                    if act_state not in {"executing", "awaiting_approval"}:
+                        self._active_agy_approvals.discard(key)
+                        self._approval_probe_next.pop(key, None)
                     self._notify_fenric_availability(
                         nexus_id,
                         thread,
                         obs["data"].get("permissions"),
                         handle=endpoint.get("handle"),
                     )
+                else:
+                    self._active_agy_approvals.discard(key)
+                    self._approval_probe_next.pop(key, None)
             except DeliveryError:
-                pass
+                self._active_agy_approvals.discard(key)
+                self._approval_probe_next.pop(key, None)
 
     @staticmethod
     def _rotation(keys: list[tuple], cursor: tuple | None) -> list[tuple]:
@@ -2833,6 +2867,7 @@ class Service:
         if not store.inbox(thread, limit=1) or not self._due(pending_key):
             return
         if agy:
+            self._active_agy_approvals.add((store.nexus_id, thread.session_id))
             future = self._agy_executor.submit(self._deliver_pending, store, endpoint, thread)
             self._agy_deliveries[thread] = (store.nexus_id, future)
         else:

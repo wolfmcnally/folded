@@ -1421,3 +1421,17 @@ def test_agy_fenric_availability_gating_push_notification_and_update_revival(hos
     inbox2 = store.inbox(coord)
     assert len(inbox2) == 2
     assert "https://fenric.tail.ts.net/d/def456" in inbox2[1]["envelope"]["body"]
+
+    # Once idle, tick() unwatches the worker so idle historical workers incur zero probes.
+    service._approval_probe_next.clear()
+    host.replies(
+        observe=reply(
+            data={
+                "exists": True,
+                "session_id": SESSION,
+                "activity": {"state": "idle"},
+            }
+        )
+    )
+    service.tick()
+    assert (nexus, SESSION) not in service._active_agy_approvals
