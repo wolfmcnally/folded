@@ -13,7 +13,7 @@ The product is Folded Space. The Python package and CLI are `folded`. The ChatGP
 | Operating system | Unix environment with native Unix sockets. Qualified on macOS arm64; Linux and Windows are not qualified. |
 | Python and `uv` | `uv` `>= 0.9.26` and managed Python `3.11` (`project/.python-version`; runtime requires Python `>= 3.11`). |
 | Optional manual build tools | `mdbook` `0.4.50` and `mdbook-admonish` `1.19.0` (provisioned locally with `./bin/docs setup` using Rust `1.91.1`, or already present on `PATH`). |
-| Optional native worker adapter | Separate local checkout of [Harness `v0.3.0`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.0) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex`, `agy` and/or `grok`). Not needed for the disposable walkthroughs. |
+| Optional native worker adapter | Separate local checkout of [Harness `v0.3.1`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.1) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex`, `agy` and/or `grok`). Not needed for the disposable walkthroughs. |
 
 ## Source checkout setup and offline verification
 
@@ -59,12 +59,12 @@ To exercise offline wheel packaging, restart recovery and synthetic diagnostics,
 
 ## Optional Harness setup for real native workers
 
-Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`, `grok`) requires a separate local [Harness `v0.3.0`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.0) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
+Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`, `grok`) requires a separate local [Harness `v0.3.1`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.1) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
 
-1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.3.0` to commit `de359224ad2cf39f261f33efd6deba81f258a8be`.
+1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.3.1` to commit `469e3494e27f87388fba23c70114d5d2ac2ca8f0`.
 
 ```sh
-git clone --branch v0.3.0 https://github.com/wolfmcnally/harness.git
+git clone --branch v0.3.1 https://github.com/wolfmcnally/harness.git
 ```
 
 ```sh
@@ -74,7 +74,7 @@ cd harness
 Verify the release commit before installing. A mismatch must stop setup:
 
 ```sh
-test "$(git rev-parse HEAD)" = "de359224ad2cf39f261f33efd6deba81f258a8be" && ./bin/setup
+test "$(git rev-parse HEAD)" = "469e3494e27f87388fba23c70114d5d2ac2ca8f0" && ./bin/setup
 ```
 
 2. Run Harness's offline smoke and artifact-hash check from the Harness checkout root:
@@ -105,7 +105,7 @@ Requalify and update `harness.json` whenever you update Harness or its virtual e
 
 ## Global instructions for agents
 
-Once Folded Space is configured, add a short block like this to the global instructions each harness reads (for example, Codex's `AGENTS.md` or Claude Code's `CLAUDE.md`). Replace the placeholders with the nexus and coordinator endpoint IDs you verified during setup. The handle is only a label.
+Once Folded Space is configured, add a short block like this to the global instructions each harness reads (for example `~/.claude/CLAUDE.md` for Claude Code, `~/.codex/AGENTS.md` for OpenAI Codex, `~/.gemini/GEMINI.md` for Antigravity, or `~/.grok/AGENTS.md` for Grok Build). Replace the placeholders with the nexus and coordinator endpoint IDs you verified during setup. The handle is only a label.
 
 ```markdown
 ### Folded Space
@@ -146,19 +146,86 @@ Message submission and status calls remain separate from native delivery. Each d
 
 Folded uses a trusted-system model with no application-level caller authentication, bearer token or per-caller authorization. Any caller who can reach `/rpc` or `/mcp` can invoke messaging and worker-lifecycle tools. Restrict network reachability to your intended trusted environment before exposing a non-loopback endpoint.
 
-## Optional MCP client registration and FoldedSpace plugin export
+## Direct MCP setup for supported harnesses
 
-To register a running Folded server with local native MCP clients, use each client's official command against your configured endpoint URL:
+Configuring Harness lets Folded launch, steer and observe workers on a machine; configuring direct MCP access lets agents running inside each harness call `folded-space` tools directly (for example to read their inbox, message peers or start child workers). Register each machine's running Folded MCP endpoint — either loopback (`http://127.0.0.1:47437/mcp`) for local-only use or your reachable HTTPS `--advertise` origin (`https://your-server.example/mcp`) — in every harness installed on that host.
+
+### Claude Code
+
+Register `folded-space` in user scope over Streamable HTTP and verify with `claude mcp list`:
 
 ```sh
 claude mcp add --scope user --transport http folded-space https://your-server.example/mcp
 ```
 
 ```sh
+claude mcp list
+```
+
+### OpenAI Codex
+
+Register `folded-space` in `~/.codex/config.toml` and verify with `codex mcp list`:
+
+```sh
 codex mcp add folded-space --url https://your-server.example/mcp
 ```
 
-Existing native sessions may cache their previous MCP tool list until restarted.
+```sh
+codex mcp list
+```
+
+On a trusted host where Codex workers should call `folded-space` tools without prompting on every invocation, you can add `default_tools_approval_mode = "approve"` under `[mcp_servers.folded-space]` in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.folded-space]
+url = "https://your-server.example/mcp"
+default_tools_approval_mode = "approve"
+```
+
+### Antigravity (AGY)
+
+Add `folded-space` to `~/.gemini/config/mcp_config.json` (and `~/.gemini/antigravity/mcp_config.json` if you also use the desktop app's separate config):
+
+```json
+{
+  "mcpServers": {
+    "folded-space": {
+      "disabled": false,
+      "serverUrl": "https://your-server.example/mcp"
+    }
+  }
+}
+```
+
+### Grok Build
+
+Register `folded-space` in user scope (`~/.grok/config.toml`; pass `--scope project` for `./.grok/config.toml`) and verify connectivity and tool discovery with `grok mcp doctor` and `grok mcp list-tools`:
+
+```sh
+grok mcp add --transport http folded-space https://your-server.example/mcp
+```
+
+```sh
+grok mcp doctor
+```
+
+```sh
+grok mcp list-tools folded-space
+```
+
+That writes the following entry to `~/.grok/config.toml`:
+
+```toml
+[mcp_servers.folded-space]
+url = "https://your-server.example/mcp"
+enabled = true
+```
+
+Grok Build also discovers MCP servers from `~/.claude.json` and `.mcp.json` when present, and supports permission rules such as `--allow "MCPTool(folded-space__*)"` in CLI invocations.
+
+Existing native sessions (and hosted MCP clients such as ChatGPT's FoldedSpace plugin) may cache their previous MCP tool list until restarted or refreshed after adding the server or upgrading Folded.
+
+### FoldedSpace ChatGPT plugin export
 
 To export a fresh portable ChatGPT plugin bundle (containing `plugin.json`, `mcp.json` and `README.md`) into a new directory without installing or deploying it:
 
@@ -191,5 +258,6 @@ Before relying on live native workers, verify each vendor on isolated disposable
 - **Claude Code:** confirm `claude --bg` launch, transcript `user-input` reconciliation and stopped-job revival through `shared_revival` (live interactive terminals remain intentionally unavailable).
 - **OpenAI Codex:** confirm app-server discovery (`daemon_ensure` for the canonical default managed socket), cold-thread resumption, native approval handling through the official client (Folded never answers approvals automatically) and optional `attach_snapshot` only if separately qualified.
 - **Antigravity (AGY):** confirm `create` with `trust_apply` in session-local `auto` mode, transcript receipt reconciliation (`agy-user-request-v1`), `session cancel` and `worker stop` cleanup verification.
+- **Grok Build (`grok`):** confirm `create` with `trust_apply` (`trusted_folders.toml`) and native readback (`grok-native-readback`), `updates.jsonl` user-input reconciliation (`grok-user-request-v1`), native rename (`_x.ai/session/rename`), `session cancel`, optional Fenric `grok.permission` availability URL relay, and `worker stop` cleanup verification.
 
 During restarts or upgrades, stop the server cleanly with `SIGTERM` (never `SIGKILL` during ordinary maintenance) so open connections drain and durable state settles. Inspect `status MESSAGE_ID` and `worker list` before taking follow-up actions; never blindly resend an `uncertain` delivery or repeat an ambiguous `worker start`.
