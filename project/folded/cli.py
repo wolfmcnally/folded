@@ -5,15 +5,17 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import mimetypes
 import sys
+import time
 from collections.abc import Sequence
 from contextlib import nullcontext
 from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
 
-from folded.client import Client, RpcUnavailable
+from folded.client import Client, RpcUnavailable, rpc
 from folded.machine import DEFAULT_PORT, Machine, server_url
 from folded.model import (
     COMPONENTS,
@@ -22,6 +24,7 @@ from folded.model import (
     DeliveryError,
     Envelope,
     MessageTooLarge,
+    identifier,
 )
 
 EVIDENCE_ACTIONS = {
@@ -281,6 +284,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     inbox = command("inbox")
     inbox.add_argument("--address", type=_value, required=True)
     inbox.add_argument("--limit", type=int, default=100)
+    wait = command(
+        "wait",
+        "Block until pending mail arrives in a coordinator inbox (wake signal only; "
+        "does not read bodies or acknowledge)",
+    )
+    wait.add_argument("--endpoint", required=True, help="Coordinator endpoint_id UUID")
+    wait.add_argument(
+        "--url",
+        default=None,
+        help=f"Folded server origin (default http://127.0.0.1:{DEFAULT_PORT} unless --state given)",
+    )
+    wait.add_argument(
+        "--timeout",
+        type=float,
+        default=1800.0,
+        help="Total seconds to wait (0.1..86400, default 1800)",
+    )
     ack = command("acknowledge")
     ack.add_argument("message_id")
     ack.add_argument("--address", type=_value, required=True)
@@ -541,11 +561,55 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         print(folded_guide(), end="")
         return 0
-    if args.command != "plugin" and args.state is None:
+    if args.command not in {"plugin", "wait"} and args.state is None:
         parser.error("--state must select an explicit new machine directory")
     try:
         if args.command == "plugin":
             result = _export_plugin(args.output, args.url)
+        elif args.command == "wait":
+            if not args.nexus:
+                raise DeliveryError("invalid-request", "Select the destination --nexus UUID")
+            if args.url is not None and args.state is not None:
+                raise DeliveryError("invalid-request", "Pass either --url or --state, not both")
+            if not math.isfinite(args.timeout) or not 0.1 <= args.timeout <= 86400.0:
+                raise DeliveryError("invalid-request", "--timeout must be a number in 0.1..86400")
+            nexus_id = identifier(args.nexus)
+            endpoint_id = identifier(args.endpoint)
+            if args.state is not None:
+                target_url = Machine.open(args.state).nexus(nexus_id)["url"]
+            else:
+                target_url = server_url(args.url or f"http://127.0.0.1:{DEFAULT_PORT}")
+            deadline = time.monotonic() + args.timeout
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        outcome = {"state": "timeout", "pending_count": 0}
+                        break
+                    step = min(30.0, max(0.1, remaining))
+                    outcome = rpc(
+                        target_url,
+                        "inbox.wait",
+                        {"address": {"endpoint_id": endpoint_id}, "timeout_seconds": step},
+                        nexus_id,
+                        timeout=step + 15.0,
+                    )
+                    if outcome.get("state") in {"ready", "stopping"}:
+                        break
+            except KeyboardInterrupt:
+                return 130
+            payload = {
+                "nexus_id": nexus_id,
+                "endpoint_id": endpoint_id,
+                "state": outcome["state"],
+                "pending_count": outcome["pending_count"],
+            }
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            if outcome["state"] == "ready":
+                return 0
+            if outcome["state"] == "timeout":
+                return 124
+            return 2
         elif args.command == "init":
             result = Machine.create(args.state).info()
         elif args.command == "serve":

@@ -197,6 +197,8 @@ Add `folded-space` to `~/.gemini/config/mcp_config.json` (and `~/.gemini/antigra
 }
 ```
 
+Interactive Antigravity sessions do not yet consume Folded's MCP Events push wake; when `folded` is on `PATH`, Antigravity automatically discovers the sanctioned `folded wait --nexus <NEXUS_ID> --endpoint <ENDPOINT_ID>` background waiter fallback from Folded's MCP server instructions and wakes immediately when coordinator mail arrives without polling on a timer.
+
 ### Grok Build
 
 Register `folded-space` in user scope (`~/.grok/config.toml`; pass `--scope project` for `./.grok/config.toml`) and verify connectivity and tool discovery with `grok mcp doctor` and `grok mcp list-tools`:

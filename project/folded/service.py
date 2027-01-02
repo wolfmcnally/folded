@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import sqlite3
 import threading
 import time
@@ -372,6 +373,7 @@ class StoppingServer(uvicorn.Server):
     async def shutdown(self, sockets: list | None = None) -> None:
         # Any exit path (should_exit without a signal included) closes the gate before draining.
         self.service.stopping.set()
+        self.service.notify_inbox_waiters()
         end = time.monotonic() + ADMITTED_DRAIN
         while self.service.admitted() and not self.force_exit and time.monotonic() < end:
             await asyncio.sleep(0.1)
@@ -438,7 +440,53 @@ class Service:
         self._notified_approvals: set[tuple[str, str, str]] = set()
         self._active_agy_approvals: set[tuple[str, str]] = set()
         self._approval_probe_next: dict[tuple[str, str], float] = {}
+        self._inbox_cond = threading.Condition()
+        self._inbox_waiters = 0
         self.log_manager: BoundedLogManager | None = None
+
+    def notify_inbox_waiters(self) -> None:
+        """Wake any blocking coordinator inbox.wait callers on mail arrival or shutdown."""
+        with self._inbox_cond:
+            self._inbox_cond.notify_all()
+
+    @staticmethod
+    def _wait_timeout(args: dict) -> float:
+        raw = args.get("timeout_seconds", 30.0)
+        if type(raw) not in {int, float} or not math.isfinite(raw) or not 0.1 <= raw <= 60.0:
+            raise DeliveryError(
+                "invalid-request", "inbox.wait timeout_seconds must be a number in 0.1..60"
+            )
+        return float(raw)
+
+    def _inbox_wait(self, store: Any, coord: Coordinator, timeout: float) -> dict[str, Any]:
+        # Validate registration and return immediately if pending mail is already waiting.
+        pending = store.inbox(coord, limit=100)
+        if pending:
+            return {"state": "ready", "pending_count": len(pending)}
+        if self.stopping.is_set():
+            return {"state": "stopping", "pending_count": 0}
+        with self._inbox_cond:
+            if self._inbox_waiters >= 64:
+                raise DeliveryError("unavailable", "Too many concurrent inbox waiters")
+            self._inbox_waiters += 1
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                if self.stopping.is_set():
+                    return {"state": "stopping", "pending_count": 0}
+                pending = store.inbox(coord, limit=100)
+                if pending:
+                    return {"state": "ready", "pending_count": len(pending)}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"state": "timeout", "pending_count": 0}
+                with self._inbox_cond:
+                    if self.stopping.is_set():
+                        return {"state": "stopping", "pending_count": 0}
+                    self._inbox_cond.wait(timeout=min(remaining, 2.0))
+        finally:
+            with self._inbox_cond:
+                self._inbox_waiters -= 1
 
     def _nexus_info(self, row: dict) -> dict:
         label = self.machine.store(row["id"]).info()["name"] if row["path"] else row["name"]
@@ -1221,6 +1269,7 @@ class Service:
                         topic="approvals/fenric",
                     )
                     store.accept(envelope)
+                    self.notify_inbox_waiters()
                 except DeliveryError:
                     pass
 
@@ -2354,6 +2403,26 @@ class Service:
             return self._native_update(args, nexus_id)
         if operation.startswith("native."):
             return self._execute(operation, args, nexus_id)
+        if operation == "inbox.wait":
+            _require(args, "address")
+            if set(args) - {"address", "timeout_seconds"}:
+                raise DeliveryError(
+                    "invalid-request", "inbox.wait takes address and timeout_seconds"
+                )
+            coord = address(args["address"])
+            if not isinstance(coord, Coordinator):
+                raise DeliveryError("invalid-request", "inbox.wait requires a coordinator address")
+            timeout = self._wait_timeout(args)
+            row = self.machine.nexus(nexus_id)
+            if not row["path"]:
+                return rpc(
+                    row["url"],
+                    "inbox.wait",
+                    {"address": coord.as_dict(), "timeout_seconds": timeout},
+                    nexus_id,
+                    timeout=timeout + 10.0,
+                )
+            return self._inbox_wait(self.machine.store(nexus_id), coord, timeout)
         store = self.machine.store(nexus_id)
         if operation in EVIDENCE_HOST:
             return self._evidence(store, nexus_id, operation, args)
@@ -2554,12 +2623,14 @@ class Service:
             if set(args) - {"envelope", "message_id", "attachments"}:
                 raise DeliveryError("invalid-request", "Unknown accept field")
             envelope = Envelope.from_dict(args["envelope"])
-            return store.accept(
+            accepted = store.accept(
                 envelope,
                 args.get("message_id"),
                 args.get("attachments"),
                 size_error=self._size_error(store, envelope),
             )
+            self.notify_inbox_waiters()
+            return accepted
         if operation == "attachment.list":
             _require(args, "message_id", "requester")
             if set(args) - {"message_id", "requester"}:
@@ -3104,6 +3175,7 @@ def create_app(
                 finally:
                     if task:
                         service.stopping.set()
+                        service.notify_inbox_waiters()
                         # Drain the native writer before releasing the machine lock.
                         await task
                     await asyncio.to_thread(service.drain_deliveries)

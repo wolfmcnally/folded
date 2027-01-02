@@ -62,6 +62,7 @@ From the first stop signal, the service starts no new work. Only `health`, `nexu
 | `messages.delete` | `delete_messages` | yes | Permanently delete messages before a cutoff and/or down to a disk-space byte limit |
 | `messages.retention` | `message_retention` | yes | Read, configure or disable daily rolling age/space permanent deletion |
 | `inbox` | `inbox` | yes | Read a coordinator inbox without acknowledging |
+| `inbox.wait` | — (`folded wait` CLI) | yes | Blocking coordinator wake signal only (returns count/state, no bodies, no ack) |
 | `acknowledge` | `acknowledge` | yes | Acknowledge one retrieved message |
 | `history` / `topics` | `history` / `topics` | yes | Read history and topics |
 | `event.status` | `events_status` | yes | Coordinator wake subscriptions: status, expiry, receipts and subscribe/refresh attempts |
@@ -88,6 +89,8 @@ From the first stop signal, the service starts no new work. Only `health`, `nexu
 | `guide` | `guide` | optional | This guide, or the pinned Harness guide |
 
 MCP Events (`events/list`, `events/subscribe`, `events/unsubscribe`) offer `message.created` for exact coordinator inboxes on the same MCP endpoint. A grant lasts at most 24 hours: the subscriber must call `events/subscribe` again before the returned `refreshBefore`, and an expired subscription sends nothing until it does. Mail is never lost meanwhile; it waits in the inbox. `events_status` shows each subscription's status and expiry, its recent callback receipts and every recent subscribe or refresh attempt with its outcome, so a coordinator that stops being woken can see why.
+
+When an interactive harness acts as a local coordinator without an active MCP Events wake subscription in `events_status` and supports reactive wakeup when a background shell command exits (such as interactive Antigravity), Folded sanctions one narrow CLI fallback instead of timer polling: launch a single background `folded wait --nexus <NEXUS_ID> --endpoint <ENDPOINT_ID> [--timeout 1800]` command (default server `http://127.0.0.1:47437`, or pass `--url` / `--state`). It blocks on an in-process server signal and exits `0` (`state: "ready"`) when mail arrives, `124` (`state: "timeout"`) on timeout, or `2` (`state: "stopping"`) if the server shuts down. It never prints message bodies or acknowledges mail; read and acknowledge arriving messages through MCP `inbox` and `acknowledge` as usual.
 
 ## Tool results
 

@@ -357,7 +357,13 @@ def create_mcp(client: Client) -> MCPServer:
         middleware=[event_capability],
         instructions=(
             "Use these FoldedSpace tools for all Folded access; never reach Folded with curl or "
-            "other raw HTTP, RPC or CLI requests. "
+            "other raw HTTP, RPC or CLI requests — with one sanctioned fallback: if you are "
+            "acting as a local coordinator whose endpoint_id has no active MCP Events wake "
+            "subscription in events_status and your harness wakes reactively on background "
+            "command completion (such as interactive Antigravity), you may run one local "
+            "background `folded wait --nexus <NEXUS_ID> --endpoint <ENDPOINT_ID>` command "
+            "instead of polling on a timer, then read and acknowledge arriving mail through MCP "
+            "inbox and acknowledge. "
             "Select the destination NexusID for every messaging operation. Prepare one envelope, "
             "retain its exact bytes, and submit that same envelope on retries. A deliberate second "
             "send needs a new preparation. Delivered means target delivery, never completed work. "
