@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import getpass
 import json
 import math
 import mimetypes
@@ -312,7 +313,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     wh_add = webhook.add_parser("add", help="Register or update a durable coordinator webhook")
     _common(wh_add)
     wh_add.add_argument("--endpoint", required=True, help="Coordinator endpoint_id UUID")
-    wh_add.add_argument("--url", required=True, help="Public HTTPS webhook trigger URL")
+    wh_add.add_argument(
+        "--url",
+        default=None,
+        help="Public HTTPS webhook trigger URL (omit with --secret-prompt to enter masked)",
+    )
     secret_src = wh_add.add_mutually_exclusive_group(required=True)
     secret_src.add_argument(
         "--secret-file",
@@ -324,6 +329,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Read the signing secret or bearer token from stdin",
     )
+    secret_src.add_argument(
+        "--secret-prompt",
+        action="store_true",
+        help="Prompt interactively with masked input for key (and URL if --url is omitted)",
+    )
     wh_add.add_argument(
         "--auth",
         choices=["standard-webhooks", "bearer"],
@@ -334,9 +344,182 @@ def main(argv: Sequence[str] | None = None) -> int:
     wh_add.add_argument("--label", default=None, help="Optional non-secret operator label")
     wh_list = webhook.add_parser("list", help="List operator webhooks (non-secret view)")
     _common(wh_list)
+    wh_resume = webhook.add_parser(
+        "resume", help="Re-activate a held operator webhook without re-entering its secret"
+    )
+    _common(wh_resume)
+    wh_resume.add_argument("subscription_id", help="Operator webhook ID (wh_...)")
     wh_remove = webhook.add_parser("remove", help="Retire an operator webhook and scrub secrets")
     _common(wh_remove)
     wh_remove.add_argument("subscription_id", help="Operator webhook ID (wh_...)")
+    doctor_cmd = command(
+        "doctor",
+        "Read-only local readiness check (server health, harness.json hashes, events, MCP configs)",
+    )
+    doctor_cmd.add_argument(
+        "--url",
+        default=None,
+        help=f"Loopback or server URL to probe (default http://127.0.0.1:{DEFAULT_PORT})",
+    )
+    onboard_cmd = command(
+        "onboard",
+        "Print copy-pasteable, non-secret MCP and agent-onboarding snippets, or preview/apply "
+        "opt-in reversible local harness MCP config changes",
+    )
+    onboard_cmd.add_argument(
+        "--url",
+        default=None,
+        help="Override MCP origin URL (defaults to this machine's configured server_url)",
+    )
+    onboard_cmd.add_argument("--factotum-handle", default=None, help="Optional factotum handle")
+    onboard_cmd.add_argument(
+        "--factotum-endpoint", default=None, help="Optional factotum endpoint_id UUID"
+    )
+    local_mcp_mode = onboard_cmd.add_mutually_exclusive_group()
+    local_mcp_mode.add_argument(
+        "--install-local",
+        action="store_true",
+        help="Preview (or with --apply, install) folded-space in local harness MCP configs",
+    )
+    local_mcp_mode.add_argument(
+        "--uninstall-local",
+        action="store_true",
+        help="Preview (or with --apply, remove) only folded-space from local harness MCP configs",
+    )
+    onboard_cmd.add_argument(
+        "--clients",
+        default=None,
+        help="Comma-separated local MCP clients (claude,codex,agy,grok); default detected only",
+    )
+    onboard_cmd.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write planned local MCP config changes (requires confirmation or --yes)",
+    )
+    onboard_cmd.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm --apply non-interactively after reviewing preview",
+    )
+    harness_cmd = command(
+        "harness",
+        "Manage hash-pinned Harness profiles (preview by default; explicit qualification)",
+    ).add_subparsers(dest="action", required=True)
+    h_pin = harness_cmd.add_parser(
+        "pin",
+        help="Generate (preview by default) or atomically write a hash-pinned harness.json",
+    )
+    _common(h_pin)
+    h_pin.add_argument(
+        "--harness-repo",
+        type=Path,
+        required=True,
+        help="Path to local Harness checkout root (or its project/ directory)",
+    )
+    h_pin.add_argument(
+        "--qualify",
+        action="append",
+        default=None,
+        help="Explicitly qualify vendor operations: VENDOR=op1,op2 (repeatable)",
+    )
+    h_pin.add_argument(
+        "--qualify-feature",
+        action="append",
+        default=None,
+        help="Explicitly qualify vendor features: VENDOR=feat1,feat2 (repeatable)",
+    )
+    h_pin.add_argument(
+        "--preserve-qualification",
+        action="store_true",
+        help="Explicitly carry forward qualified_operations/features from existing harness.json",
+    )
+    h_pin.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write harness.json atomically with backup (requires confirmation or --yes)",
+    )
+    h_pin.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm --apply non-interactively after reviewing preview",
+    )
+    op_guide_cmd = command(
+        "operator-guide",
+        "Manage explicitly published machine/nexus constitutional files and project roots "
+        "(preview by default; read-only over MCP)",
+    ).add_subparsers(dest="action", required=True)
+    og_set = op_guide_cmd.add_parser(
+        "set",
+        help="Preview (default) or save machine/nexus constitutional files and project roots",
+    )
+    _common(og_set)
+    og_set.add_argument(
+        "--file",
+        action="append",
+        dest="snapshot_files",
+        default=None,
+        help="Copy UTF-8 snapshot file ([LABEL=]PATH; repeatable)",
+    )
+    og_set.add_argument(
+        "--live-file",
+        action="append",
+        dest="live_files",
+        default=None,
+        help="Pin canonical regular file for live reads ([LABEL=]PATH; repeatable)",
+    )
+    og_set.add_argument(
+        "--project-root",
+        action="append",
+        dest="project_roots",
+        default=None,
+        help="Allowlist a project root dir for scoped constitutional reads (repeatable)",
+    )
+    og_set.add_argument(
+        "--project-filename",
+        action="append",
+        dest="project_filenames",
+        default=None,
+        help="Override allowed constitutional filenames inside project_roots (repeatable)",
+    )
+    og_set.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write 0600 operator_guide config atomically with backup (confirm or --yes)",
+    )
+    og_set.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm --apply non-interactively after reviewing preview",
+    )
+    og_show = op_guide_cmd.add_parser(
+        "show",
+        help="Read published operator guidance (local or routed to a remote machine_id)",
+    )
+    _common(og_show)
+    og_show.add_argument("--machine-id", default=None, help="Optional target MachineID")
+    og_show.add_argument("--cwd", default=None, help="Optional project directory path")
+    og_show.add_argument(
+        "--scope",
+        choices=["all", "machine", "nexus", "project"],
+        default="all",
+        help="Guidance scope to read (default: all)",
+    )
+    og_show.add_argument("--max-bytes", type=int, default=65536)
+    og_clear = op_guide_cmd.add_parser(
+        "clear",
+        help="Preview (default) or reversibly clear machine/nexus operator guide config",
+    )
+    _common(og_clear)
+    og_clear.add_argument(
+        "--apply",
+        action="store_true",
+        help="Remove config after creating 0600 backup (requires confirmation or --yes)",
+    )
+    og_clear.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm --apply non-interactively after reviewing preview",
+    )
     session = command(
         "session", "Bounded registered-session diagnostics; snapshot attach is explicit"
     ).add_subparsers(dest="action", required=True)
@@ -655,11 +838,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "webhook":
             from folded.events import EventSource
 
-            source = EventSource(Machine.open(args.state))
+            machine = Machine.open(args.state)
+            source = EventSource(machine)
             if args.action == "add":
                 if not args.nexus:
                     raise DeliveryError("invalid-request", "Select the destination --nexus UUID")
-                if args.secret_file is not None:
+                url = args.url
+                label = args.label
+                if url is None and not args.secret_prompt:
+                    raise DeliveryError(
+                        "invalid-request",
+                        "Pass --url or use --secret-prompt to enter the webhook URL interactively",
+                    )
+                if args.secret_prompt:
+                    nid = identifier(args.nexus)
+                    eid = identifier(args.endpoint)
+                    selected = machine.store(nid).lookup({"endpoint_id": eid})
+                    if selected["address"] != {"endpoint_id": eid} or not selected["managed"]:
+                        raise DeliveryError(
+                            "invalid-request", "Expected an eligible exact coordinator endpoint"
+                        )
+                    print(
+                        f"Target bot: handle={selected['handle']} "
+                        f"endpoint_id={eid} nexus_id={nid} auth={args.auth}",
+                        file=sys.stderr,
+                    )
+                    if url is None:
+                        url = getpass.getpass("Webhook POST URL (hidden): ").strip()
+                    secret = getpass.getpass("Webhook Bearer key / secret (hidden): ").strip()
+                    if label is None:
+                        label = selected["handle"]
+                elif args.secret_file is not None:
                     sf = args.secret_file
                     if not sf.is_file() or sf.is_symlink():
                         raise DeliveryError(
@@ -673,20 +882,286 @@ def main(argv: Sequence[str] | None = None) -> int:
                     secret = sf.read_text(encoding="utf-8").strip()
                 else:
                     secret = sys.stdin.read().strip()
+                if args.auth == "bearer":
+                    if secret.startswith("Authorization:"):
+                        secret = secret[len("Authorization:") :].strip()
+                    if secret.startswith("Bearer "):
+                        secret = secret[len("Bearer ") :].strip()
                 result = source.add_webhook(
                     nexus_id=args.nexus,
                     endpoint_id=args.endpoint,
-                    url=args.url,
+                    url=url,
                     secret=secret,
                     auth=args.auth,
                     topic_prefix=args.topic_prefix,
-                    label=args.label,
+                    label=label,
                 )
             elif args.action == "list":
                 nexus_filter = identifier(args.nexus) if args.nexus else None
                 result = {"webhooks": source.list_webhooks(nexus_filter)}
+            elif args.action == "resume":
+                result = source.resume_webhook(args.subscription_id)
             else:
                 result = source.remove_webhook(args.subscription_id)
+        elif args.command == "doctor":
+            from folded.onboarding import doctor
+
+            result = doctor(args.state, url=args.url)
+        elif args.command == "onboard":
+            from folded.onboarding import manage_local_mcp, onboard
+
+            if not args.nexus:
+                raise DeliveryError("invalid-request", "Select the destination --nexus UUID")
+            local_mode = (
+                "install" if args.install_local else ("uninstall" if args.uninstall_local else None)
+            )
+            if (args.apply or args.yes or args.clients) and local_mode is None:
+                raise DeliveryError(
+                    "invalid-request",
+                    "--clients, --apply, and --yes require --install-local or --uninstall-local",
+                )
+            if args.yes and not args.apply:
+                raise DeliveryError("invalid-request", "--yes requires --apply")
+            if local_mode is None:
+                result = onboard(
+                    args.state,
+                    nexus_id=args.nexus,
+                    url=args.url,
+                    factotum_handle=args.factotum_handle,
+                    factotum_endpoint=args.factotum_endpoint,
+                )
+            else:
+                client_list = (
+                    [part for part in args.clients.split(",") if part.strip()]
+                    if args.clients is not None
+                    else None
+                )
+                preview = manage_local_mcp(
+                    args.state,
+                    nexus_id=args.nexus,
+                    mode=local_mode,
+                    url=args.url,
+                    clients=client_list,
+                    apply=False,
+                )
+                if not args.apply:
+                    result = preview
+                elif not preview["any_changes"]:
+                    result = manage_local_mcp(
+                        args.state,
+                        nexus_id=args.nexus,
+                        mode=local_mode,
+                        url=args.url,
+                        clients=client_list,
+                        apply=True,
+                    )
+                else:
+                    expected = {
+                        row["config_path"]: row["before_sha256"]
+                        for row in preview["clients"]
+                        if row["action"] != "skipped"
+                    }
+                    if not args.yes:
+                        print("Planned local MCP config changes:", file=sys.stderr)
+                        for row in preview["clients"]:
+                            if row["changed"]:
+                                print(
+                                    f"  - {row['client']}: {row['action']} -> {row['config_path']}",
+                                    file=sys.stderr,
+                                )
+                        if not sys.stdin.isatty():
+                            raise DeliveryError(
+                                "invalid-request",
+                                "Refusing non-interactive local MCP write without --yes; "
+                                "review preview first or pass --apply --yes",
+                            )
+                        reply = input("Apply these local MCP config changes? [y/N]: ").strip()
+                        if reply.lower() not in {"y", "yes"}:
+                            raise DeliveryError(
+                                "invalid-request",
+                                "Aborted by operator; no config files were modified",
+                            )
+                    result = manage_local_mcp(
+                        args.state,
+                        nexus_id=args.nexus,
+                        mode=local_mode,
+                        url=args.url,
+                        clients=client_list,
+                        apply=True,
+                        expected_digests=expected,
+                    )
+                    if result.get("partial_failure"):
+                        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+                        print(
+                            "Partial local MCP apply failure (multi-client writes are NOT "
+                            f"transactional): {result.get('error')}",
+                            file=sys.stderr,
+                        )
+                        if result.get("recovery_commands"):
+                            print(
+                                "Manual recovery for already-modified files:",
+                                file=sys.stderr,
+                            )
+                            for cmd in result["recovery_commands"]:
+                                print(f"  {cmd}", file=sys.stderr)
+                        return 1
+        elif args.command == "harness" and args.action == "pin":
+            from folded.onboarding import harness_pin
+
+            if args.yes and not args.apply:
+                raise DeliveryError("invalid-request", "--yes requires --apply")
+            preview = harness_pin(
+                args.state,
+                harness_repo=args.harness_repo,
+                qualify=args.qualify,
+                qualify_feature=args.qualify_feature,
+                preserve_qualification=args.preserve_qualification,
+                apply=False,
+            )
+            if not args.apply:
+                result = preview
+            elif not preview["changed"]:
+                result = harness_pin(
+                    args.state,
+                    harness_repo=args.harness_repo,
+                    qualify=args.qualify,
+                    qualify_feature=args.qualify_feature,
+                    preserve_qualification=args.preserve_qualification,
+                    apply=True,
+                    expected_sha256=preview["before_sha256"],
+                )
+            else:
+                if not args.yes:
+                    vendors = ", ".join(sorted(preview["qualified_operations"])) or "none"
+                    print(
+                        f"Planned harness pin: {preview['target_path']} "
+                        f"({preview['artifact_count']} artifacts, qualified vendors: {vendors}, "
+                        f"qualification_source={preview['qualification_source']})",
+                        file=sys.stderr,
+                    )
+                    if not sys.stdin.isatty():
+                        raise DeliveryError(
+                            "invalid-request",
+                            "Refusing non-interactive harness.json write without --yes; "
+                            "review preview first or pass --apply --yes",
+                        )
+                    reply = input("Write pinned harness.json? [y/N]: ").strip()
+                    if reply.lower() not in {"y", "yes"}:
+                        raise DeliveryError(
+                            "invalid-request",
+                            "Aborted by operator; harness.json was not modified",
+                        )
+                result = harness_pin(
+                    args.state,
+                    harness_repo=args.harness_repo,
+                    qualify=args.qualify,
+                    qualify_feature=args.qualify_feature,
+                    preserve_qualification=args.preserve_qualification,
+                    apply=True,
+                    expected_sha256=preview["before_sha256"],
+                )
+        elif args.command == "operator-guide":
+            from folded.operator_guide import clear_operator_guide, set_operator_guide
+
+            if args.action == "show":
+                client = Client(Machine.open(args.state))
+                values: dict[str, object] = {"scope": args.scope, "max_bytes": args.max_bytes}
+                if args.machine_id:
+                    values["machine_id"] = args.machine_id
+                if args.cwd:
+                    values["cwd"] = args.cwd
+                result = client.call("operator.guide", values, args.nexus)
+            elif args.action == "set":
+                if args.yes and not args.apply:
+                    raise DeliveryError("invalid-request", "--yes requires --apply")
+                preview = set_operator_guide(
+                    args.state,
+                    nexus_id=args.nexus,
+                    snapshot_files=args.snapshot_files,
+                    live_files=args.live_files,
+                    project_roots=args.project_roots,
+                    project_filenames=args.project_filenames,
+                    apply=False,
+                )
+                if not args.apply:
+                    result = preview
+                elif not preview["changed"]:
+                    result = set_operator_guide(
+                        args.state,
+                        nexus_id=args.nexus,
+                        snapshot_files=args.snapshot_files,
+                        live_files=args.live_files,
+                        project_roots=args.project_roots,
+                        project_filenames=args.project_filenames,
+                        apply=True,
+                        expected_sha256=preview["before_sha256"],
+                    )
+                else:
+                    if not args.yes:
+                        print(
+                            f"Planned operator-guide ({preview['scope']}): "
+                            f"{preview['target_path']} ({len(preview['entries'])} files, "
+                            f"{len(preview['project_roots'])} project roots)",
+                            file=sys.stderr,
+                        )
+                        if not sys.stdin.isatty():
+                            raise DeliveryError(
+                                "invalid-request",
+                                "Refusing non-interactive operator-guide write without --yes; "
+                                "review preview first or pass --apply --yes",
+                            )
+                        reply = input("Write operator-guide config? [y/N]: ").strip()
+                        if reply.lower() not in {"y", "yes"}:
+                            raise DeliveryError(
+                                "invalid-request",
+                                "Aborted by operator; operator-guide config was not modified",
+                            )
+                    result = set_operator_guide(
+                        args.state,
+                        nexus_id=args.nexus,
+                        snapshot_files=args.snapshot_files,
+                        live_files=args.live_files,
+                        project_roots=args.project_roots,
+                        project_filenames=args.project_filenames,
+                        apply=True,
+                        expected_sha256=preview["before_sha256"],
+                    )
+            else:
+                if args.yes and not args.apply:
+                    raise DeliveryError("invalid-request", "--yes requires --apply")
+                preview = clear_operator_guide(args.state, nexus_id=args.nexus, apply=False)
+                if not args.apply or not preview["changed"]:
+                    result = clear_operator_guide(
+                        args.state,
+                        nexus_id=args.nexus,
+                        apply=args.apply,
+                        expected_sha256=preview["before_sha256"],
+                    )
+                else:
+                    if not args.yes:
+                        print(
+                            f"Planned operator-guide clear ({preview['scope']}): "
+                            f"{preview['target_path']}",
+                            file=sys.stderr,
+                        )
+                        if not sys.stdin.isatty():
+                            raise DeliveryError(
+                                "invalid-request",
+                                "Refusing non-interactive operator-guide clear without --yes; "
+                                "review preview first or pass --apply --yes",
+                            )
+                        reply = input("Clear operator-guide config? [y/N]: ").strip()
+                        if reply.lower() not in {"y", "yes"}:
+                            raise DeliveryError(
+                                "invalid-request",
+                                "Aborted by operator; operator-guide config was not modified",
+                            )
+                    result = clear_operator_guide(
+                        args.state,
+                        nexus_id=args.nexus,
+                        apply=True,
+                        expected_sha256=preview["before_sha256"],
+                    )
         elif args.command == "serve":
             import uvicorn
 

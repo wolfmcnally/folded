@@ -219,6 +219,7 @@ class Client:
             "session.discover",
             "machine.storage",
             "machine.retention",
+            "operator.guide",
         }:
             arguments = dict(arguments or {})
             arguments["machine_id"] = arguments.get("machine_id") or self.machine.machine_id

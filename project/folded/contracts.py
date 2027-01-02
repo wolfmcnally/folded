@@ -539,6 +539,7 @@ class EventSubscription(Record):
     pending_event: str | None
     receipts: list[EventReceipt]
     kind: Literal["mcp-events", "operator-webhook"] = "mcp-events"
+    auth: Literal["standard-webhooks", "bearer"] = "standard-webhooks"
     label: str | None = None
 
 
@@ -574,6 +575,36 @@ class HarnessGuide(Record):
     text: str = Field(description="The pinned Harness artifact's own API.md.")
     provenance: HarnessGuideProvenance
     machine_id: str
+
+
+class OperatorGuideEntry(Record):
+    label: str
+    mode: Literal["snapshot", "live-file", "project-file"]
+    status: Literal["ok", "unavailable"]
+    sha256: str | None
+    bytes: int
+    truncated: bool
+    redacted: bool
+    text: str | None
+    reason: str | None = None
+
+
+class OperatorGuideScope(Record):
+    present: bool
+    updated_at: str | None
+    entries: list[OperatorGuideEntry]
+    truncated: bool
+    total_bytes: int
+
+
+class OperatorGuide(Record):
+    machine_id: str
+    nexus_id: str | None
+    cwd: str | None
+    scope: Literal["all", "machine", "nexus", "project"]
+    machine: OperatorGuideScope | None
+    nexus: OperatorGuideScope | None
+    project: OperatorGuideScope | None
 
 
 class Worker(Record):
@@ -1324,6 +1355,7 @@ MembersResult = result("MembersResult", Members)
 TopicsResult = result("TopicsResult", Topics)
 EventsStatusResult = result("EventsStatusResult", EventsStatus)
 GuideResult = result("GuideResult", FoldedGuide, HarnessGuide)
+OperatorGuideResult = result("OperatorGuideResult", OperatorGuide)
 WorkersResult = result("WorkersResult", Workers)
 StartedResult = result("StartedResult", Started, StartPending)
 StoppedResult = result("StoppedResult", Stopped)

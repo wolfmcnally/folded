@@ -76,7 +76,7 @@ def qualified(machine):
 def test_every_tool_publishes_a_specific_resolvable_object_schema(tmp_path):
     machine = Machine.create(tmp_path / "machine")
     catalog = {tool.name: tool for tool in asyncio.run(create_mcp(Client(machine)).list_tools())}
-    assert len(catalog) == 53, "MESSAGE_LIMITS_CATALOG_SIZE"
+    assert len(catalog) == 54, "MESSAGE_LIMITS_CATALOG_SIZE"
     for name, tool in catalog.items():
         schema = tool.output_schema
         assert schema and schema != GENERIC, "GENERIC_SCHEMA:" + name

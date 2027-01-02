@@ -2303,6 +2303,107 @@ class Service:
             if topic == "folded":
                 return {"topic": "folded", "text": folded_guide()}
             return {**self.native.vendor.guide(), "machine_id": self.machine.machine_id}
+        if operation == "operator.guide":
+            from folded.operator_guide import (
+                DEFAULT_MAX_BYTES,
+                MAX_TOTAL_BYTES,
+                MIN_MAX_BYTES,
+                read_machine_guide,
+                read_nexus_guide,
+                read_project_guide,
+            )
+
+            if set(args) - {"machine_id", "scope", "cwd", "max_bytes"}:
+                raise DeliveryError("invalid-request", "Unknown operator.guide field")
+            scope = args.get("scope") or "all"
+            if scope not in {"all", "machine", "nexus", "project"}:
+                raise DeliveryError(
+                    "invalid-request", "operator.guide scope must be all, machine, nexus or project"
+                )
+            max_bytes = args.get("max_bytes")
+            if max_bytes is None:
+                max_bytes = DEFAULT_MAX_BYTES
+            if (
+                type(max_bytes) is not int
+                or max_bytes < MIN_MAX_BYTES
+                or max_bytes > MAX_TOTAL_BYTES
+            ):
+                raise DeliveryError(
+                    "invalid-request",
+                    f"max_bytes must be an integer in {MIN_MAX_BYTES}..{MAX_TOTAL_BYTES}",
+                )
+            cwd = args.get("cwd")
+            if cwd is not None and (not isinstance(cwd, str) or not cwd.strip()):
+                raise DeliveryError("invalid-request", "cwd must be a non-empty path string")
+            if scope == "nexus" and cwd is not None:
+                raise DeliveryError("invalid-request", "cwd cannot be combined with scope='nexus'")
+            if scope == "project" and cwd is None:
+                raise DeliveryError("invalid-request", "scope='project' requires cwd")
+
+            target = (
+                identifier(args["machine_id"])
+                if args.get("machine_id") is not None
+                else self.machine.machine_id
+            )
+            clean_nexus = identifier(nexus_id) if nexus_id else None
+            if scope == "nexus" and not clean_nexus:
+                raise DeliveryError("invalid-request", "Nexus operator guide requires a NexusID")
+
+            machine_section = None
+            project_section = None
+            if scope in {"all", "machine", "project"}:
+                if target != self.machine.machine_id:
+                    if not clean_nexus:
+                        raise DeliveryError(
+                            "invalid-request", "Remote operator_guide requires a NexusID"
+                        )
+                    remote_args: dict[str, Any] = {
+                        "machine_id": target,
+                        "scope": scope,
+                        "max_bytes": max_bytes,
+                    }
+                    if cwd is not None:
+                        remote_args["cwd"] = cwd
+                    remote = rpc(
+                        self.machine.node(clean_nexus, target),
+                        "operator.guide",
+                        remote_args,
+                        None,
+                    )
+                    machine_section = remote["machine"]
+                    project_section = remote["project"]
+                else:
+                    if scope in {"all", "machine"}:
+                        machine_section = read_machine_guide(self.machine.root, max_bytes=max_bytes)
+                    if (scope == "project") or (scope == "all" and cwd is not None):
+                        project_section = read_project_guide(
+                            self.machine.root, cwd, max_bytes=max_bytes
+                        )
+
+            nexus_section = None
+            if scope in {"all", "nexus"} and clean_nexus:
+                row = self.machine.nexus(clean_nexus)
+                if row["path"]:
+                    nexus_section = read_nexus_guide(
+                        self.machine.root, clean_nexus, max_bytes=max_bytes
+                    )
+                else:
+                    remote_nexus = self._host_call(
+                        clean_nexus,
+                        "operator.guide",
+                        {"scope": "nexus", "max_bytes": max_bytes},
+                    )
+                    nexus_section = remote_nexus["nexus"]
+
+            return {
+                "machine_id": target,
+                "nexus_id": clean_nexus,
+                "cwd": cwd,
+                "scope": scope,
+                "machine": machine_section,
+                "nexus": nexus_section,
+                "project": project_section,
+            }
         if operation == "native.worker_name":
             _require(args, "harness", "cwd")
             return self.native.resolve_name(

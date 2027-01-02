@@ -201,6 +201,24 @@ TOOL_PARAMETER_DESCRIPTIONS: dict[tuple[str, str], str] = {
     ("guide", "machine_id"): (
         "Machine whose guide to read; omitted means the machine serving this call."
     ),
+    ("operator_guide", "nexus_id"): (
+        "NexusID to read nexus-wide operator guidance from and to route to a remote machine_id."
+    ),
+    ("operator_guide", "machine_id"): (
+        "Target device MachineID whose constitutional files (and optional project cwd) to read; "
+        "omitted means the machine serving this call."
+    ),
+    ("operator_guide", "cwd"): (
+        "Optional absolute project directory on the target machine; reads only allowlisted "
+        "constitutional files (e.g. AGENTS.md, CLAUDE.md) inside operator-configured project_roots."
+    ),
+    ("operator_guide", "scope"): (
+        "Which guidance scopes to return: all (default: machine + nexus + project when cwd given), "
+        "machine, nexus, or project (requires cwd)."
+    ),
+    ("operator_guide", "max_bytes"): (
+        "UTF-8 byte cap per scope (1024..131072, default 65536); oversized text truncates cleanly."
+    ),
     ("delete_messages", "before"): (
         "Optional UTC date (YYYY-MM-DD, interpreted as UTC midnight) or ISO-8601 timestamp with "
         "offset; permanently deletes messages accepted strictly before this cutoff."
@@ -352,7 +370,7 @@ def create_mcp(client: Client) -> MCPServer:
     server = FoldedSpace(
         "folded-space",
         title="FoldedSpace",
-        version="0.4.1",
+        version="0.5.0",
         extensions=[CoordinatorEvents(client)],
         middleware=[event_capability],
         instructions=(
@@ -371,7 +389,14 @@ def create_mcp(client: Client) -> MCPServer:
             "retain its exact bytes, and submit that same envelope on retries. A deliberate second "
             "send needs a new preparation. Delivered means target delivery, never completed work. "
             "Keep your coordinator endpoint_id per nexus and use that endpoint's inbox; reading "
-            "does not acknowledge. Rooms use explicit room or room_id selectors. "
+            "does not acknowledge. When joining a nexus as a new bot or coordinator without a "
+            "retained endpoint_id, call create_coordinator once with a distinct handle and retain "
+            "the returned endpoint_id so peers can address you individually; check events_status "
+            "for active push wake, and if you are a cloud bot without MCP Events push, use a "
+            "scheduled inbox routine (no secrets) or ask the operator to bind a durable local "
+            "webhook directly in their terminal (`folded webhook add --auth bearer "
+            "--secret-prompt`; never ask the operator to paste webhook URLs or keys into chat) "
+            "rather than calling events/subscribe. Rooms use explicit room or room_id selectors. "
             "Any native session that exists can be addressed by its exact address "
             "{machine_id, harness, session_id} with no registration step: its first use as a "
             "message destination, trace, snapshot, control or activity target records it in the "
@@ -393,7 +418,10 @@ def create_mcp(client: Client) -> MCPServer:
             "get_attachment), never bare local filesystem paths; never assume a receiver can read "
             "the sender's filesystem, even when machines appear shared, and report the limitation "
             "if attachment transfer is unavailable. To diagnose a session: session_trace first, "
-            "session_snapshot only while it is running. Call guide for the full procedures, "
+            "session_snapshot only while it is running. Call operator_guide (with nexus_id, "
+            "target machine_id, and optional project cwd) to read each device's and project's "
+            "explicitly published constitutional files and operator preferences before starting "
+            "or steering workers. Call guide for the full procedures, "
             "refusal meanings and limits; tool text cached by a long-lived client can predate the "
             "running release, and guide always returns the current text. Actors are trusted."
         ),
@@ -1332,6 +1360,25 @@ def create_mcp(client: Client) -> MCPServer:
         topic harness returns the pinned Harness adapter's own API guide with provenance.
         """
         return await invoke("guide", {"topic": topic, "machine_id": machine_id}, nexus_id)
+
+    @server.tool(annotations=read)
+    async def operator_guide(
+        nexus_id: str | None = None,
+        machine_id: str | None = None,
+        cwd: str | None = None,
+        scope: Literal["all", "machine", "nexus", "project"] = "all",
+        max_bytes: int = 65536,
+    ) -> Annotated[CallToolResult, contracts.OperatorGuideResult]:
+        """Read explicitly operator-published constitutional files and preferences for a machine,
+        nexus, and/or allowlisted project directory (routable to remote joined machines).
+        Recommended for coordinators before starting or steering workers on a device or project.
+        """
+        args: dict[str, Any] = {"scope": scope, "max_bytes": max_bytes}
+        if machine_id is not None:
+            args["machine_id"] = machine_id
+        if cwd is not None:
+            args["cwd"] = cwd
+        return await invoke("operator.guide", args, nexus_id)
 
     @server.tool(annotations=read)
     async def workers(

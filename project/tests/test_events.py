@@ -71,7 +71,7 @@ def test_current_mcp_advertises_coordinator_events_without_replacing_tools(
                         for row in observed
                     ), "EVENT_CAPABILITY_MISSING_FROM_ACTUAL_HTTP_DISCOVERY"
                     tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-                    assert len(tools) == 53, "PUBLISHED_TOOL_COUNT_CHANGED"
+                    assert len(tools) == 54, "PUBLISHED_TOOL_COUNT_CHANGED"
                     for name, open_world in (
                         ("session_activity", False),
                         ("session_quiescence", False),

@@ -435,6 +435,7 @@ class EventSource:
             "pending_event": sub["pending"]["event_id"] if sub["pending"] else None,
             "receipts": sub["receipts"][-20:],
             "kind": sub.get("kind", "mcp-events"),
+            "auth": sub.get("auth", "standard-webhooks"),
             "label": sub.get("label"),
         }
 
@@ -548,6 +549,44 @@ class EventSource:
                 "nexus_id": args["nexus_id"],
                 "endpoint_id": args["endpoint_id"],
                 "outcome": "webhook-removed",
+                "id": sub_id,
+            }
+        )
+        return view
+
+    def resume_webhook(self, sub_id: str) -> dict:
+        """Re-activate a held or scope-unavailable operator webhook without re-entering secrets."""
+        if not isinstance(sub_id, str) or not sub_id.startswith("wh_"):
+            raise DeliveryError("invalid-request", "Expected an operator webhook id (wh_...)")
+        with self._sub_lock(sub_id):
+            with self.store.locked() as data:
+                if data is None or sub_id not in data:
+                    raise DeliveryError("not-found", "Unknown operator webhook")
+                sub = data[sub_id]
+                if sub.get("kind") != "operator-webhook":
+                    raise DeliveryError("invalid-request", "Expected an operator webhook")
+                if (
+                    sub["status"] in _RETIRED_STATUSES
+                    or not sub.get("url")
+                    or not sub.get("secret")
+                ):
+                    raise DeliveryError(
+                        "invalid-state",
+                        "Retired webhook has scrubbed credentials; re-add it with `webhook add`",
+                    )
+                self._scope(sub["arguments"], require_current=True)
+                sub.update(status="active", pending=None, next_at=0)
+                now = self.clock()
+                _prune_retired(data, now)
+                self.store.save(data)
+                args = sub["arguments"]
+                view = self._public_subscription(sub, now)
+        self.store.record_attempt(
+            {
+                "at": self.clock(),
+                "nexus_id": args["nexus_id"],
+                "endpoint_id": args["endpoint_id"],
+                "outcome": "webhook-resumed",
                 "id": sub_id,
             }
         )

@@ -35,8 +35,8 @@ def test_every_served_parameter_is_described_and_otherwise_unchanged(tmp_path):
                 parameter,
             )
     assert (
-        len(tools) == 53
-        and sum(len(t.input_schema.get("properties", {})) for t in tools.values()) == 219
+        len(tools) == 54
+        and sum(len(t.input_schema.get("properties", {})) for t in tools.values()) == 224
     ), "MESSAGE_LIMITS_PARAMETER_COUNT"
 
 
