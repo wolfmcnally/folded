@@ -6,21 +6,21 @@ The product is Folded Space. The Python package and CLI are `folded`. The ChatGP
 
 ## Prerequisites and supported environments
 
-`folded` `0.5.2` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
+`folded` `0.5.3` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
 
 | Requirement | Details |
 |---|---|
 | Operating system | Unix environment with native Unix sockets. Qualified on macOS arm64; Linux and Windows are not qualified. |
 | Python and `uv` | `uv` `>= 0.9.26` and managed Python `3.11` (`project/.python-version`; runtime requires Python `>= 3.11`). |
 | Optional manual build tools | `mdbook` `0.4.50` and `mdbook-admonish` `1.19.0` (provisioned locally with `./bin/docs setup` using Rust `1.91.1`, or already present on `PATH`). |
-| Optional native worker adapter | Separate local checkout of [Harness `v0.3.3`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.3) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex`, `agy` and/or `grok`). Not needed for the disposable walkthroughs. |
+| Optional native worker adapter | Separate local checkout of [Harness `v0.3.4`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.4) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex`, `agy` and/or `grok`). Not needed for the disposable walkthroughs. |
 
 ## Source checkout setup and offline verification
 
 Clone the repository, provision the isolated virtual environment in `project/.venv`, and verify the CLI and disposable loopback walkthrough:
 
 ```sh
-git clone --branch v0.5.2 https://github.com/wolfmcnally/folded.git
+git clone --branch v0.5.3 https://github.com/wolfmcnally/folded.git
 ```
 
 ```sh
@@ -59,12 +59,12 @@ To exercise offline wheel packaging, restart recovery and synthetic diagnostics,
 
 ## Optional Harness setup for real native workers
 
-Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`, `grok`) requires a separate local [Harness `v0.3.3`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.3) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
+Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`, `grok`) requires a separate local [Harness `v0.3.4`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.4) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
 
-1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.3.3` to commit `436eae5720b34d6ab15bb1a458592fa70b82fd03`.
+1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.3.4` to commit `80bb862ec06c3b04b808550593791246f5b4d3c8`.
 
 ```sh
-git clone --branch v0.3.3 https://github.com/wolfmcnally/harness.git
+git clone --branch v0.3.4 https://github.com/wolfmcnally/harness.git
 ```
 
 ```sh
@@ -74,7 +74,7 @@ cd harness
 Verify the release commit before installing. A mismatch must stop setup:
 
 ```sh
-test "$(git rev-parse HEAD)" = "436eae5720b34d6ab15bb1a458592fa70b82fd03" && ./bin/setup
+test "$(git rev-parse HEAD)" = "80bb862ec06c3b04b808550593791246f5b4d3c8" && ./bin/setup
 ```
 
 2. Run Harness's offline smoke and artifact-hash check from the Harness checkout root:
@@ -434,7 +434,7 @@ Any user can run Folded Space across one workstation or multiple private devices
 #### Prerequisites per worker device
 
 1. **One Folded server per device:** Initialize a fresh state directory (`folded init --state <DEVICE_STATE>`) and run `folded serve` on each device. Host the nexus on `<PRIMARY_HOST>` (`folded nexus create`) and join any additional devices over private HTTPS (`folded nexus join --state <SECONDARY_STATE> --nexus <NEXUS_ID> --url https://<PRIMARY_HOST>:8443`).
-2. **Pinned Harness + natively signed-in CLIs:** Install [Harness `v0.3.3`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.3) on each device that will run native workers, sign in natively to the vendor CLIs you want to use, and generate/qualify `<DEVICE_STATE>/harness.json` with `folded harness pin --state <DEVICE_STATE> --harness-repo <HARNESS_PATH> --qualify ... --apply` (including `create`, `deliver`, `observe`, `stop`, `activity`, `trace`, `inventory`, and features such as `shared_revival` and `trust_apply` after qualifying each vendor on that host).
+2. **Pinned Harness + natively signed-in CLIs:** Install [Harness `v0.3.4`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.4) on each device that will run native workers, sign in natively to the vendor CLIs you want to use, and generate/qualify `<DEVICE_STATE>/harness.json` with `folded harness pin --state <DEVICE_STATE> --harness-repo <HARNESS_PATH> --qualify ... --apply` (including `create`, `deliver`, `observe`, `stop`, `activity`, `trace`, `inventory`, and features such as `shared_revival` and `trust_apply` after qualifying each vendor on that host).
 3. **Optional Fenric relay:** Install [Fenric](https://github.com/wolfmcnally/fenric) on worker devices if you want interactive permission or question dialogs forwarded directly to the operator's browser (coordinators relay the Fenric URL to the human operator rather than approving it themselves).
 4. **Publish machine & project constitutional files (`operator_guide`):** Local native workers automatically read their device's and project's constitutional files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), but remote coordinators (such as a ChatGPT Dot, Grok Bot, or a coordinator on another device) cannot read local host filesystems directly. On each device, explicitly publish that device's constitutional files and allowlisted project roots via the preview-by-default local CLI (read-only over MCP; never writable remotely):
 

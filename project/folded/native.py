@@ -349,7 +349,7 @@ class CodexConnection:
             self.request(
                 "initialize",
                 {
-                    "clientInfo": {"name": "folded", "version": "0.5.2"},
+                    "clientInfo": {"name": "folded", "version": "0.5.3"},
                     "capabilities": {"experimentalApi": True},
                 },
             )
