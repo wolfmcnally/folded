@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="864" height="160" viewBox="0 0 864 160">
+  <title>Folded Space</title>
+  <g transform="translate(124 80) scale(.84)">
+    <path d="M-114 0 C-63 -74 0 -109 97 -21 C7 -78 -32 -51 -81 -5 L-42 16 Z" fill="#000000"/>
+    <path d="M-32 0 A32 32 0 0 1 30 -11 C5 -20 -5 10 -32 0Z" fill="#000000"/>
+    <g transform="rotate(180)">
+      <path d="M-114 0 C-63 -74 0 -109 97 -21 C7 -78 -32 -51 -81 -5 L-42 16 Z" fill="#000000"/>
+      <path d="M-32 0 A32 32 0 0 1 30 -11 C5 -20 -5 10 -32 0Z" fill="#000000"/>
+    </g>
+  </g>
+  <g transform="translate(550 58) scale(2.08)">
+    <g stroke-linecap="square" stroke-linejoin="round">
+      <g transform="translate(-136.84 0) scale(0.88)">
+        <g transform="translate(0 0) scale(1)">
+          <path d="M0 24V0H17 M0 12H14" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+        <g transform="translate(24 0) scale(1)">
+          <path d="M0 12A12 12 0 1 1 24 12A12 12 0 1 1 0 12Z" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+        <g transform="translate(57 0) scale(1)">
+          <path d="M0 0V24H16" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+        <g transform="translate(82 0) scale(1)">
+          <path d="M0 0H9 A12 12 0 0 1 9 24H0Z" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+        <g transform="translate(112 0) scale(1)">
+          <path d="M17 0H0V24H17 M0 12H14" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+        <g transform="translate(138 0) scale(1)">
+          <path d="M0 0H9 A12 12 0 0 1 9 24H0Z" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+        <g transform="translate(180 0) scale(1)">
+          <path d="M17 0H6 A6 6 0 0 0 6 12H12A6 6 0 0 1 12 24H0" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+        <g transform="translate(207 0) scale(1)">
+          <path d="M0 24V0H11 A7 7 0 0 1 11 14H0" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+        <g transform="translate(232 0) scale(1)">
+          <path d="M0 24L11.5 0L23 24 M5 15H18" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+        <g transform="translate(264 0) scale(1)">
+          <path d="M21 4 A12 12 0 1 0 21 20" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+        <g transform="translate(294 0) scale(1)">
+          <path d="M17 0H0V24H17 M0 12H14" fill="none" stroke="#000000" stroke-width="2.95"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>

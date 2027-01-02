@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Folded Space</title>
+  <g transform="translate(128 128) scale(1)">
+    <path d="M-114 0 C-63 -74 0 -109 97 -21 C7 -78 -32 -51 -81 -5 L-42 16 Z" fill="#000000"/>
+    <path d="M-32 0 A32 32 0 0 1 30 -11 C5 -20 -5 10 -32 0Z" fill="#000000"/>
+    <g transform="rotate(180)">
+      <path d="M-114 0 C-63 -74 0 -109 97 -21 C7 -78 -32 -51 -81 -5 L-42 16 Z" fill="#000000"/>
+      <path d="M-32 0 A32 32 0 0 1 30 -11 C5 -20 -5 10 -32 0Z" fill="#000000"/>
+    </g>
+  </g>
+</svg>

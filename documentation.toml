@@ -5,6 +5,7 @@ rust = "1.91.1"
 
 [book]
 directory = "manual"
+assets = ["images/folded-space-logo-horizontal-color.svg"]
 
 [preview]
 port = 34187
