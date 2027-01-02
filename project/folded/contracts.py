@@ -541,6 +541,8 @@ class EventSubscription(Record):
     kind: Literal["mcp-events", "operator-webhook"] = "mcp-events"
     auth: Literal["standard-webhooks", "bearer"] = "standard-webhooks"
     label: str | None = None
+    remind_after_seconds: int | None = None
+    max_reminders: int | None = None
 
 
 class EventAttempt(Record):

@@ -198,6 +198,12 @@ TOOL_PARAMETER_DESCRIPTIONS: dict[tuple[str, str], str] = {
     ("discover_sessions", "max_bytes"): (
         "Bound on the Harness page before Folded adds its registration annotations."
     ),
+    ("session_trace", "max_bytes"): (
+        "UTF-8 byte cap for the trace response (1024..262144, default 32768). Pass up to 262144 "
+        "with a smaller limit to read a long turn without middle truncation; for deliverables "
+        "over ~32 KiB, have the worker send a Folded attachment (up to 2 MiB, read via "
+        "get_attachment)."
+    ),
     ("guide", "machine_id"): (
         "Machine whose guide to read; omitted means the machine serving this call."
     ),
@@ -370,7 +376,7 @@ def create_mcp(client: Client) -> MCPServer:
     server = FoldedSpace(
         "folded-space",
         title="FoldedSpace",
-        version="0.5.0",
+        version="0.5.1",
         extensions=[CoordinatorEvents(client)],
         middleware=[event_capability],
         instructions=(
@@ -655,6 +661,9 @@ def create_mcp(client: Client) -> MCPServer:
         """Read bounded exact-session conversation evidence without starting/reviving; an
         unregistered session is adopted by its exact address on first use.
         Contains selected private session text; partial and unavailable evidence stays explicit.
+        Default max_bytes is 32768 (32 KiB) and accepts up to 262144 (256 KiB); pass a higher
+        max_bytes (and smaller limit) to inspect a long turn, or use Folded attachments (up to
+        2 MiB via get_attachment) for large deliverables.
         """
         return await invoke(
             "session.trace",

@@ -1177,6 +1177,49 @@ class Store:
                 )
             ]
 
+    def pending_unacked_for_reminder(
+        self, recipient: Coordinator, *, topic_prefix: str | None = None, limit: int = 50
+    ) -> list[dict]:
+        """Oldest still-unacknowledged coordinator inbox copies for bounded reminder wakes."""
+        if not isinstance(recipient, Coordinator):
+            raise DeliveryError("invalid-request", "Expected exact coordinator")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise DeliveryError("invalid-request", "Reminder page limit is 1..100")
+        with self._db() as db:
+            endpoint = self._endpoint(db, recipient)
+            self._require_eligible(endpoint)
+            rows = []
+            for row in db.execute(
+                "SELECT m.rowid AS sequence,m.id,"
+                "CASE WHEN length(CAST(m.envelope AS BLOB))<=32768 THEN m.envelope END "
+                "AS envelope,substr(m.topic,1,1025) AS topic,m.accepted_at FROM messages m "
+                "CROSS JOIN deliveries d ON d.message_id=m.id AND d.recipient=? "
+                "WHERE d.state=? AND m.sender<>? AND d.cancel_reason IS NULL "
+                "AND m.accepted_at>=? ORDER BY m.rowid LIMIT ?",
+                (
+                    endpoint["address"],
+                    State.PENDING,
+                    endpoint["address"],
+                    self._delivery_cutoff(db),
+                    limit,
+                ),
+            ):
+                t = row["topic"] or ""
+                if topic_prefix and t != topic_prefix and not t.startswith(topic_prefix + "/"):
+                    continue
+                rows.append(
+                    {
+                        "sequence": row["sequence"],
+                        "message_id": row["id"],
+                        "envelope": json.loads(row["envelope"])
+                        if row["envelope"] is not None
+                        else None,
+                        "topic": row["topic"],
+                        "accepted_at": row["accepted_at"],
+                    }
+                )
+            return rows
+
     def note_pending(self, recipient: Any, detail: str) -> None:
         """Persist changed readiness reasons without minting attempts or duplicate evidence."""
         canonical(detail)

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import time
 
 import pytest
 
@@ -257,4 +258,102 @@ def test_webhook_validation_refuses_http_and_bad_secret(tmp_path):
             secret="not-a-whsec-key",
             auth="standard-webhooks",
         )
+    assert exc.value.reason == "invalid-request"
+
+
+def test_webhook_stale_unacked_reminders_bounded_and_stop_on_ack(tmp_path, capsys):
+    machine, service, source, transport, now, nid, clu, bot_a, _bot_b = _setup_two_bots(tmp_path)
+    sec = "bearer-reminder-token-001"
+    wh = source.add_webhook(
+        nexus_id=nid,
+        endpoint_id=bot_a["endpoint_id"],
+        url="https://hooks.example.test/bot-a",
+        secret=sec,
+        auth="bearer",
+        label="bot-a",
+        remind_after_seconds=300,
+        max_reminders=2,
+    )
+    assert wh["remind_after_seconds"] == 300
+    assert wh["max_reminders"] == 2
+
+    # Send one message to bot_a (accepted_at uses utc_now; align fake clock to real epoch).
+    now[0] = time.time()
+    mid = _send(service, nid, clu, bot_a, "Needs follow-through")["message_id"]
+
+    # Initial wake fires immediately.
+    source.tick()
+    assert len(transport.calls) == 1
+    first_body = json.loads(transport.calls[0][2].decode())
+    assert first_body["eventId"].startswith("evt_")
+    assert "reminder" not in first_body["data"]
+
+    # Before remind_after_seconds elapses, no reminder fires.
+    now[0] += 290
+    source.tick()
+    assert len(transport.calls) == 1
+
+    # After 300s unacked, reminder #1 fires.
+    now[0] += 20
+    source.tick()
+    assert len(transport.calls) == 2
+    rem1 = json.loads(transport.calls[1][2].decode())
+    assert rem1["eventId"].startswith("rem_")
+    assert rem1["data"]["reminder"] == 1
+    assert rem1["data"]["message_id"] == mid
+
+    # After another 300s unacked, reminder #2 fires.
+    now[0] += 305
+    source.tick()
+    assert len(transport.calls) == 3
+    rem2 = json.loads(transport.calls[2][2].decode())
+    assert rem2["eventId"].startswith("rem_")
+    assert rem2["data"]["reminder"] == 2
+
+    # Bounded at max_reminders=2: no 3rd reminder fires.
+    now[0] += 1000
+    source.tick()
+    assert len(transport.calls) == 3
+
+    # Update reminders via CLI without re-entering secrets: raise max_reminders to 3, then ack.
+    code = cli_main(
+        [
+            "webhook",
+            "update",
+            "--state",
+            str(machine.root),
+            wh["id"],
+            "--remind-after",
+            "120",
+            "--max-reminders",
+            "3",
+        ]
+    )
+    assert code == 0
+    updated = json.loads(capsys.readouterr().out)
+    assert updated["remind_after_seconds"] == 120
+    assert updated["max_reminders"] == 3
+    assert sec not in json.dumps(updated)
+
+    # Acknowledge the message -> no 3rd reminder fires even after advancing clock.
+    service.call("acknowledge", {"message_id": mid, "address": bot_a}, nid)
+    now[0] += 500
+    source.tick()
+    assert len(transport.calls) == 3
+
+    # Disable reminders via CLI.
+    code = cli_main(
+        ["webhook", "update", "--state", str(machine.root), wh["id"], "--disable-reminders"]
+    )
+    assert code == 0
+    disabled = json.loads(capsys.readouterr().out)
+    assert disabled["remind_after_seconds"] is None
+    assert disabled["max_reminders"] is None
+
+    # Validation refuses out-of-range remind_after_seconds or max_reminders without remind_after.
+    with pytest.raises(DeliveryError) as exc:
+        source.update_webhook_reminders(wh["id"], remind_after_seconds=10)
+    assert exc.value.reason == "invalid-request"
+    with pytest.raises(DeliveryError) as exc:
+        source.update_webhook_reminders(wh["id"], remind_after_seconds=None, max_reminders=2)
     assert exc.value.reason == "invalid-request"

@@ -342,8 +342,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     wh_add.add_argument("--topic-prefix", default=None, help="Optional topic prefix filter")
     wh_add.add_argument("--label", default=None, help="Optional non-secret operator label")
+    wh_add.add_argument(
+        "--remind-after",
+        type=int,
+        default=None,
+        help="Opt-in seconds (60..86400) before re-waking on unacknowledged inbox mail",
+    )
+    wh_add.add_argument(
+        "--max-reminders",
+        type=int,
+        default=None,
+        help="Max reminder re-wakes per unacked message (1..20, default 3; needs --remind-after)",
+    )
     wh_list = webhook.add_parser("list", help="List operator webhooks (non-secret view)")
     _common(wh_list)
+    wh_update = webhook.add_parser(
+        "update",
+        help="Update stale-unacked reminders on an operator webhook without re-entering secrets",
+    )
+    _common(wh_update)
+    wh_update.add_argument("subscription_id", help="Operator webhook ID (wh_...)")
+    wh_rem_group = wh_update.add_mutually_exclusive_group(required=True)
+    wh_rem_group.add_argument(
+        "--remind-after",
+        type=int,
+        default=None,
+        help="Enable/set reminder interval in seconds (60..86400)",
+    )
+    wh_rem_group.add_argument(
+        "--disable-reminders",
+        action="store_true",
+        help="Disable stale-unacked reminder re-wakes",
+    )
+    wh_update.add_argument(
+        "--max-reminders",
+        type=int,
+        default=None,
+        help="Max reminder re-wakes per unacknowledged message (1..20, default 3)",
+    )
     wh_resume = webhook.add_parser(
         "resume", help="Re-activate a held operator webhook without re-entering its secret"
     )
@@ -895,10 +931,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     auth=args.auth,
                     topic_prefix=args.topic_prefix,
                     label=label,
+                    remind_after_seconds=args.remind_after,
+                    max_reminders=args.max_reminders,
                 )
             elif args.action == "list":
                 nexus_filter = identifier(args.nexus) if args.nexus else None
                 result = {"webhooks": source.list_webhooks(nexus_filter)}
+            elif args.action == "update":
+                result = source.update_webhook_reminders(
+                    args.subscription_id,
+                    remind_after_seconds=None if args.disable_reminders else args.remind_after,
+                    max_reminders=None if args.disable_reminders else args.max_reminders,
+                )
             elif args.action == "resume":
                 result = source.resume_webhook(args.subscription_id)
             else:

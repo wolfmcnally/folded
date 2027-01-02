@@ -1195,6 +1195,52 @@ class Service:
             )
         return result
 
+    @staticmethod
+    def _fenric_action_summary(row: dict[str, Any]) -> str | None:
+        """Build a concise 1-line human-readable preview of a pending Fenric permission."""
+        action = row.get("action") if isinstance(row.get("action"), dict) else {}
+        tool_meta = row.get("tool_meta") if isinstance(row.get("tool_meta"), dict) else {}
+        raw_input = action.get("rawInput") if isinstance(action.get("rawInput"), dict) else {}
+        title = action.get("title").strip() if isinstance(action.get("title"), str) else ""
+        tool_name = (
+            tool_meta.get("tool_name").strip()
+            if isinstance(tool_meta.get("tool_name"), str)
+            else ""
+        )
+        desc = ""
+        for key in ("description", "explanation", "summary"):
+            val = raw_input.get(key)
+            if isinstance(val, str) and val.strip():
+                desc = " ".join(val.split())
+                break
+        cmd = ""
+        for key in ("command", "cmd", "CommandLine"):
+            val = raw_input.get(key)
+            if isinstance(val, str) and val.strip():
+                cmd = " ".join(val.split())
+                break
+        target = ""
+        for key in ("path", "file_path", "target_file", "target_path", "url"):
+            val = raw_input.get(key)
+            if isinstance(val, str) and val.strip():
+                target = " ".join(val.split())
+                break
+        parts: list[str] = []
+        if title:
+            parts.append(title)
+        elif tool_name:
+            parts.append(tool_name)
+        if desc:
+            parts.append(desc[:100] + ("…" if len(desc) > 100 else ""))
+        if cmd:
+            parts.append(f"`{cmd[:100] + ('…' if len(cmd) > 100 else '')}`")
+        elif target:
+            parts.append(target[:100] + ("…" if len(target) > 100 else ""))
+        if not parts:
+            return None
+        summary = " — ".join(parts)
+        return summary[:220] + ("…" if len(summary) > 220 else "")
+
     def _notify_fenric_availability(
         self, nexus_id: str, thread: Thread, permissions: Any, *, handle: str | None = None
     ) -> None:
@@ -1215,6 +1261,13 @@ class Service:
             store = self.machine.store(nexus_id)
         except DeliveryError:
             return
+        if handle is None:
+            try:
+                endpoint = store.lookup(thread.as_dict())
+                if isinstance(endpoint, dict) and isinstance(endpoint.get("handle"), str):
+                    handle = endpoint["handle"]
+            except DeliveryError:
+                pass
         coordinators = [
             Coordinator(row["address"]["endpoint_id"])
             for row in store.participants()
@@ -1241,22 +1294,31 @@ class Service:
             if len(self._notified_approvals) >= 1024:
                 self._notified_approvals.clear()
             self._notified_approvals.add(dedupe_key)
+            action_summary = self._fenric_action_summary(row)
+            request_id = row.get("request_id")
             payload = {
                 "schema": "fenric.availability.v1",
                 "worker_handle": handle,
                 "address": thread.as_dict(),
-                "request_id": row.get("request_id"),
+                "request_id": request_id,
                 "interaction_id": avail["interaction_id"],
                 "url": avail["url"],
                 "expires_at_ms": avail.get("expires_at_ms"),
                 "host_label": avail.get("host_label"),
+                "action_summary": action_summary,
                 "auto_review": row.get("auto_review"),
                 "tool_meta": row.get("tool_meta"),
             }
-            body = (
-                f"Worker {handle or thread.session_id} is awaiting operator approval via Fenric.\n"
-                f"Open in browser: {avail['url']}\n" + canonical(payload)
-            )
+            req_tag = f" (request #{request_id})" if request_id is not None else ""
+            lines = [
+                f"Worker {handle or thread.session_id} is awaiting one-time operator approval "
+                f"via Fenric{req_tag}."
+            ]
+            if action_summary:
+                lines.append(f"Action: {action_summary}")
+            lines.append(f"Open in browser: {avail['url']}")
+            lines.append(canonical(payload))
+            body = "\n".join(lines)
             for coord in coordinators:
                 try:
                     envelope = Envelope(

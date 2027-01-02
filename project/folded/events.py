@@ -56,6 +56,7 @@ def event_definition() -> dict:
                 "recipient": {"type": "object"},
                 "envelope": {"type": "object"},
                 "truncated": {"type": "boolean"},
+                "reminder": {"type": "integer", "minimum": 1},
             },
             "required": ["message_id", "nexus_id", "recipient", "truncated"],
             "additionalProperties": False,
@@ -418,6 +419,25 @@ class EventSource:
             raise DeliveryError("invalid-request", "Webhook label must be 1..120 printable chars")
         return value
 
+    @staticmethod
+    def _validate_reminders(
+        remind_after_seconds: int | None, max_reminders: int | None
+    ) -> tuple[int | None, int | None]:
+        if remind_after_seconds is None:
+            if max_reminders is not None:
+                raise DeliveryError(
+                    "invalid-request", "max_reminders requires remind_after_seconds"
+                )
+            return None, None
+        if type(remind_after_seconds) is not int or not 60 <= remind_after_seconds <= 86400:
+            raise DeliveryError(
+                "invalid-request", "remind_after_seconds must be an integer 60..86400"
+            )
+        count = 3 if max_reminders is None else max_reminders
+        if type(count) is not int or not 1 <= count <= 20:
+            raise DeliveryError("invalid-request", "max_reminders must be an integer 1..20")
+        return remind_after_seconds, count
+
     def _public_subscription(self, sub: dict, now: float) -> dict:
         expires = sub.get("expires")
         status = (
@@ -437,6 +457,8 @@ class EventSource:
             "kind": sub.get("kind", "mcp-events"),
             "auth": sub.get("auth", "standard-webhooks"),
             "label": sub.get("label"),
+            "remind_after_seconds": sub.get("remind_after_seconds"),
+            "max_reminders": sub.get("max_reminders"),
         }
 
     def add_webhook(
@@ -449,6 +471,8 @@ class EventSource:
         auth: str = "standard-webhooks",
         topic_prefix: str | None = None,
         label: str | None = None,
+        remind_after_seconds: int | None = None,
+        max_reminders: int | None = None,
     ) -> dict:
         """Register or update a durable operator-managed coordinator webhook."""
         if auth not in {"standard-webhooks", "bearer"}:
@@ -456,6 +480,7 @@ class EventSource:
                 "invalid-request", "Webhook auth must be 'standard-webhooks' or 'bearer'"
             )
         clean_label = self._validate_label(label)
+        remind_after, remind_max = self._validate_reminders(remind_after_seconds, max_reminders)
         scope_args = {"nexus_id": nexus_id, "endpoint_id": endpoint_id}
         if topic_prefix is not None:
             scope_args["topic_prefix"] = topic_prefix
@@ -489,6 +514,8 @@ class EventSource:
                     "expires": None,
                     "status": "active",
                     "next_at": 0,
+                    "remind_after_seconds": remind_after,
+                    "max_reminders": remind_max,
                 }
                 if previous and _is_active(previous, now):
                     sub = {**previous, **sub}
@@ -511,6 +538,8 @@ class EventSource:
                         receipts=previous["receipts"] if previous else [],
                     )
                     outcome = "webhook-updated" if previous else "webhook-created"
+                if remind_after is None:
+                    sub.pop("reminders", None)
                 data[sub_id] = sub
                 _prune_retired(data, now)
                 self.store.save(data)
@@ -521,6 +550,48 @@ class EventSource:
                 "nexus_id": arguments["nexus_id"],
                 "endpoint_id": arguments["endpoint_id"],
                 "outcome": outcome,
+                "id": sub_id,
+            }
+        )
+        return view
+
+    def update_webhook_reminders(
+        self,
+        sub_id: str,
+        *,
+        remind_after_seconds: int | None,
+        max_reminders: int | None = None,
+    ) -> dict:
+        """Enable, tune, or disable stale-unacked reminders without re-entering webhook secrets."""
+        if not isinstance(sub_id, str) or not sub_id.startswith("wh_"):
+            raise DeliveryError("invalid-request", "Expected an operator webhook id (wh_...)")
+        remind_after, remind_max = self._validate_reminders(remind_after_seconds, max_reminders)
+        with self._sub_lock(sub_id):
+            with self.store.locked() as data:
+                if data is None or sub_id not in data:
+                    raise DeliveryError("not-found", "Unknown operator webhook")
+                sub = data[sub_id]
+                if sub.get("kind") != "operator-webhook":
+                    raise DeliveryError("invalid-request", "Expected an operator webhook")
+                if sub["status"] in _RETIRED_STATUSES:
+                    raise DeliveryError(
+                        "invalid-state", "Cannot update reminders on a retired webhook"
+                    )
+                sub["remind_after_seconds"] = remind_after
+                sub["max_reminders"] = remind_max
+                if remind_after is None:
+                    sub.pop("reminders", None)
+                now = self.clock()
+                _prune_retired(data, now)
+                self.store.save(data)
+                args = sub["arguments"]
+                view = self._public_subscription(sub, now)
+        self.store.record_attempt(
+            {
+                "at": self.clock(),
+                "nexus_id": args["nexus_id"],
+                "endpoint_id": args["endpoint_id"],
+                "outcome": "webhook-reminders-updated",
                 "id": sub_id,
             }
         )
@@ -711,27 +782,130 @@ class EventSource:
                         break
                     if sub["cursor"] != previous_cursor:
                         dirty = True
+                if (
+                    not sub["pending"]
+                    and sub.get("kind") == "operator-webhook"
+                    and type(sub.get("remind_after_seconds")) is int
+                    and sub["remind_after_seconds"] >= 60
+                ):
+                    remind_after = sub["remind_after_seconds"]
+                    remind_max = sub.get("max_reminders") or 3
+                    prefix = sub["arguments"].get("topic_prefix")
+                    unacked = store.pending_unacked_for_reminder(
+                        endpoint, topic_prefix=prefix, limit=50
+                    )
+                    unacked_ids = {row["message_id"] for row in unacked}
+                    reminders = sub.get("reminders")
+                    if isinstance(reminders, dict):
+                        pruned = {mid: rec for mid, rec in reminders.items() if mid in unacked_ids}
+                        if len(pruned) != len(reminders):
+                            sub["reminders"] = pruned
+                            dirty = True
+                        reminders = pruned
+                    else:
+                        reminders = {}
+                    for message in unacked:
+                        if message["sequence"] > sub["cursor"]:
+                            continue
+                        try:
+                            accepted_ts = datetime.fromisoformat(
+                                message["accepted_at"].replace("Z", "+00:00")
+                            ).timestamp()
+                        except ValueError:
+                            continue
+                        rec = reminders.get(message["message_id"])
+                        sent_count = rec["count"] if isinstance(rec, dict) else 0
+                        last_at = rec["last_at"] if isinstance(rec, dict) else accepted_ts
+                        if sent_count >= remind_max or (now - last_at) < remind_after:
+                            continue
+                        reminder_num = sent_count + 1
+                        event_id = (
+                            "rem_"
+                            + hashlib.sha256(
+                                canonical([sub["id"], message["message_id"], reminder_num]).encode()
+                            ).hexdigest()
+                        )
+                        envelope = message["envelope"]
+                        payload = {
+                            "message_id": message["message_id"],
+                            "nexus_id": store.nexus_id,
+                            "recipient": endpoint.as_dict(),
+                            "truncated": envelope is None,
+                            "reminder": reminder_num,
+                        }
+                        if envelope is not None:
+                            payload["envelope"] = envelope
+                        event = {
+                            "eventId": event_id,
+                            "name": EVENT,
+                            "timestamp": message["accepted_at"],
+                            "data": payload,
+                            "cursor": None,
+                        }
+                        body = canonical(event).encode()
+                        if len(body) > MAX_BODY:
+                            del payload["envelope"]
+                            payload["truncated"] = True
+                            body = canonical(event).encode()
+                        sub["pending"] = {
+                            "event_id": event_id,
+                            "sequence": sub["cursor"],
+                            "body": body.decode(),
+                            "attempts": 0,
+                            "is_reminder": True,
+                            "message_id": message["message_id"],
+                            "reminder_num": reminder_num,
+                        }
+                        fresh_pending = True
+                        break
                 pending = sub["pending"]
                 if pending is None:
                     continue
                 if not fresh_pending:
-                    current = store.notification_page(endpoint, pending["sequence"] - 1, limit=1)
-                    if not current or current[0]["sequence"] != pending["sequence"]:
-                        sub["receipts"] = (
-                            sub["receipts"]
-                            + [
-                                {
-                                    "event_id": pending["event_id"],
-                                    "attempt": pending["attempts"],
-                                    "at": now,
-                                    "http_status": 0,
-                                    "reason": "copy-cancelled-before-callback",
-                                }
-                            ]
-                        )[-100:]
-                        sub.update(cursor=pending["sequence"], pending=None, next_at=0)
-                        dirty = True
-                        continue
+                    if pending.get("is_reminder"):
+                        prefix = sub["arguments"].get("topic_prefix")
+                        still_pending = {
+                            row["message_id"]
+                            for row in store.pending_unacked_for_reminder(
+                                endpoint, topic_prefix=prefix, limit=50
+                            )
+                        }
+                        if pending.get("message_id") not in still_pending:
+                            sub["receipts"] = (
+                                sub["receipts"]
+                                + [
+                                    {
+                                        "event_id": pending["event_id"],
+                                        "attempt": pending["attempts"],
+                                        "at": now,
+                                        "http_status": 0,
+                                        "reason": "acknowledged-before-reminder",
+                                    }
+                                ]
+                            )[-100:]
+                            sub.update(pending=None, next_at=0)
+                            dirty = True
+                            continue
+                    else:
+                        current = store.notification_page(
+                            endpoint, pending["sequence"] - 1, limit=1
+                        )
+                        if not current or current[0]["sequence"] != pending["sequence"]:
+                            sub["receipts"] = (
+                                sub["receipts"]
+                                + [
+                                    {
+                                        "event_id": pending["event_id"],
+                                        "attempt": pending["attempts"],
+                                        "at": now,
+                                        "http_status": 0,
+                                        "reason": "copy-cancelled-before-callback",
+                                    }
+                                ]
+                            )[-100:]
+                            sub.update(cursor=pending["sequence"], pending=None, next_at=0)
+                            dirty = True
+                            continue
                 candidate_lock = self._sub_lock(sub["id"])
                 if not candidate_lock.acquire(blocking=False):
                     continue
@@ -761,6 +935,9 @@ class EventSource:
                     pending["body"].encode(),
                     pending["attempts"],
                     pending["sequence"],
+                    bool(pending.get("is_reminder")),
+                    pending.get("message_id"),
+                    pending.get("reminder_num"),
                 )
                 break
             if dirty:
@@ -768,7 +945,17 @@ class EventSource:
                 self.store.save(data)
         if dispatch is None:
             return
-        sub_id, post_sub, event_id, body_bytes, attempts, sequence = dispatch
+        (
+            sub_id,
+            post_sub,
+            event_id,
+            body_bytes,
+            attempts,
+            sequence,
+            is_reminder,
+            rem_message_id,
+            rem_num,
+        ) = dispatch
         try:
             try:
                 code, _ = self._post(post_sub, event_id, body_bytes)
@@ -781,31 +968,54 @@ class EventSource:
                 sub = (data or {}).get(sub_id)
                 if sub is None:
                     return
+                now_done = self.clock()
                 sub["receipts"] = (
                     sub["receipts"]
                     + [
                         {
                             "event_id": event_id,
                             "attempt": attempts,
-                            "at": self.clock(),
+                            "at": now_done,
                             "http_status": code,
                             "reason": reason,
                         }
                     ]
                 )[-100:]
                 if 200 <= code < 300:
-                    sub.update(cursor=sequence, pending=None, next_at=0)
+                    if is_reminder and isinstance(rem_message_id, str) and rem_num:
+                        reminders = sub.get("reminders")
+                        if not isinstance(reminders, dict):
+                            reminders = {}
+                        reminders[rem_message_id] = {"count": rem_num, "last_at": now_done}
+                        if len(reminders) > 200:
+                            oldest = sorted(reminders.items(), key=lambda item: item[1]["last_at"])
+                            reminders = dict(oldest[-200:])
+                        sub["reminders"] = reminders
+                        sub.update(pending=None, next_at=0)
+                    else:
+                        sub.update(cursor=sequence, pending=None, next_at=0)
                 elif code == 410:
                     self._retire(sub, "callback-gone")
                 elif code == 413:
                     # Permanent per-event failure is retained explicitly. Never
                     # retry this event, including after a normal TTL refresh.
-                    sub.update(cursor=sequence, pending=None, next_at=0)
+                    if is_reminder and isinstance(rem_message_id, str):
+                        reminders = sub.get("reminders")
+                        if not isinstance(reminders, dict):
+                            reminders = {}
+                        reminders[rem_message_id] = {
+                            "count": sub.get("max_reminders") or 3,
+                            "last_at": now_done,
+                        }
+                        sub["reminders"] = reminders
+                        sub.update(pending=None, next_at=0)
+                    else:
+                        sub.update(cursor=sequence, pending=None, next_at=0)
                 elif (400 <= code < 500 and code != 429) or attempts >= 5:
                     sub["status"] = "held"
                 else:
-                    sub["next_at"] = self.clock() + min(60, 2**attempts)
-                _prune_retired(data, self.clock())
+                    sub["next_at"] = now_done + min(60, 2**attempts)
+                _prune_retired(data, now_done)
                 self.store.save(data)
         finally:
             if sub_lock is not None:

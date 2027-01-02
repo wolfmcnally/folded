@@ -248,6 +248,14 @@ def test_grok_trust_required_and_fenric_availability_gating_and_push(
         "requests": [
             {
                 "request_id": 0,
+                "action": {
+                    "toolCallId": "tc-g2",
+                    "title": "Run shell command",
+                    "rawInput": {
+                        "command": "git status",
+                        "description": "Check repository status",
+                    },
+                },
                 "availability": {
                     "schema": "fenric.availability.v1",
                     "interaction_id": "int-g2",
@@ -255,14 +263,18 @@ def test_grok_trust_required_and_fenric_availability_gating_and_push(
                     "expires_at_ms": 9999999999999,
                     "host_label": "MAIN",
                 },
-                "tool_meta": {"name": "shell"},
+                "tool_meta": {"tool_name": "run_terminal_command", "read_only": False},
             }
         ],
     }
-    service._notify_fenric_availability(nexus_id, thread, perms, handle="grok-alpha")
-    service._notify_fenric_availability(nexus_id, thread, perms, handle="grok-alpha")
+    service._notify_fenric_availability(nexus_id, thread, perms, handle=None)
+    service._notify_fenric_availability(nexus_id, thread, perms, handle=None)
     inbox = service.call("inbox", {"address": coord["address"]}, nexus_id)["messages"]
     assert len(inbox) == 1
     assert inbox[0]["envelope"]["topic"] == "approvals/fenric"
-    assert "https://main.tail.ts.net:8444/d/grok-2" in inbox[0]["envelope"]["body"]
+    body = inbox[0]["envelope"]["body"]
+    assert "Worker grok-alpha" in body
+    assert "(request #0)" in body
+    assert "Action: Run shell command — Check repository status — `git status`" in body
+    assert "https://main.tail.ts.net:8444/d/grok-2" in body
     assert isinstance(Coordinator(coord["address"]["endpoint_id"]), Coordinator)

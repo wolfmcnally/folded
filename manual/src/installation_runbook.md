@@ -6,21 +6,21 @@ The product is Folded Space. The Python package and CLI are `folded`. The ChatGP
 
 ## Prerequisites and supported environments
 
-`folded` `0.5.0` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
+`folded` `0.5.1` is currently distributed as a source-available Git checkout only (locked in `project/pyproject.toml` and `project/uv.lock`; there is no public package registry or binary installer channel yet).
 
 | Requirement | Details |
 |---|---|
 | Operating system | Unix environment with native Unix sockets. Qualified on macOS arm64; Linux and Windows are not qualified. |
 | Python and `uv` | `uv` `>= 0.9.26` and managed Python `3.11` (`project/.python-version`; runtime requires Python `>= 3.11`). |
 | Optional manual build tools | `mdbook` `0.4.50` and `mdbook-admonish` `1.19.0` (provisioned locally with `./bin/docs setup` using Rust `1.91.1`, or already present on `PATH`). |
-| Optional native worker adapter | Separate local checkout of [Harness `v0.3.1`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.1) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex`, `agy` and/or `grok`). Not needed for the disposable walkthroughs. |
+| Optional native worker adapter | Separate local checkout of [Harness `v0.3.2`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.2) (issues: [Harness Issues](https://github.com/wolfmcnally/harness/issues)) plus unmodified natively signed-in vendor CLIs (`claude`, `codex`, `agy` and/or `grok`). Not needed for the disposable walkthroughs. |
 
 ## Source checkout setup and offline verification
 
 Clone the repository, provision the isolated virtual environment in `project/.venv`, and verify the CLI and disposable loopback walkthrough:
 
 ```sh
-git clone --branch v0.5.0 https://github.com/wolfmcnally/folded.git
+git clone --branch v0.5.1 https://github.com/wolfmcnally/folded.git
 ```
 
 ```sh
@@ -59,12 +59,12 @@ To exercise offline wheel packaging, restart recovery and synthetic diagnostics,
 
 ## Optional Harness setup for real native workers
 
-Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`, `grok`) requires a separate local [Harness `v0.3.1`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.1) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
+Disposable walkthroughs run without Harness. Starting, observing or delivering to real native sessions (`claude`, `codex`, `agy`, `grok`) requires a separate local [Harness `v0.3.2`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.2) checkout and a hash-pinned `harness.v1` profile in each Folded machine state directory.
 
-1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.3.1` to commit `469e3494e27f87388fba23c70114d5d2ac2ca8f0`.
+1. Clone the Harness release in its own checkout (Python 3.11+, `uv >= 0.9.26`, optional `zstd` for compressed transcripts/rollouts). This Folded Space preview pins Harness `v0.3.2` to commit `a1e60ee0a38c3055c628a7a7cc960d2b5b9fb471`.
 
 ```sh
-git clone --branch v0.3.1 https://github.com/wolfmcnally/harness.git
+git clone --branch v0.3.2 https://github.com/wolfmcnally/harness.git
 ```
 
 ```sh
@@ -395,7 +395,8 @@ Then send one test Folded message to that Bot and re-run `folded webhook list` (
    - **Auth & renewal:** Folded sends HTTPS `POST` with `Authorization: Bearer <key>`, `webhook-id`, `webhook-timestamp`, and the `message.created` JSON payload. Durable operator webhooks (`kind: "operator-webhook"`, `expires: null`) have **no 24-hour expiration** and require **no renewal**.
    - **Verification status:** Masked URL/key entry, `Bearer` prefix stripping, `0600` storage, live reload, `resume`, and `remove` are unit-tested locally. **One live single-bot wake result** has been verified end-to-end on a saved Grok Bot routine: Folded accepted a test message from a ChatGPT Dot, retried once after an initial transient transport error (`http_status: 0`), delivered the Bearer webhook callback (`http_status: 200`, `accepted-by-callback`), and the webhook-triggered Grok Bot run executed fresh Folded `inbox` and `acknowledge` calls over Tailscale (returning `state: "delivered"`, `recipient-acknowledgment`, and an empty final `inbox` read) completing ~13 seconds after the webhook event with no error or approval prompt. This single pass does **not** establish general reliability across idle periods, additional bots, write/reply delegations, or other platforms (personal-tailnet docs still do not explicitly list webhook triggers, and open upstream user reports [`cursor/plugins#1142`](https://github.com/cursor/plugins/issues/1142) and [`cursor/plugins#1145`](https://github.com/cursor/plugins/issues/1145) remain open).
 
-6. **Recover, rotate, or revoke:**
+6. **Recover, enable stale-mail reminders, rotate, or revoke:**
+   - **Enable or tune stale-unacknowledged reminder re-wakes** (opt-in, without re-entering secrets): `folded webhook update --state /path/to/machine-state <wh_...> --remind-after 300 --max-reminders 3` (re-triggers the webhook if an inbox message stays unacknowledged for 300 seconds, up to 3 bounded reminders; disable with `--disable-reminders`, or set at creation time on `folded webhook add`). Useful when a bot's background-completion turn hits a transient connector restriction and needs a fresh webhook-originated wake to finish reading/acknowledging.
    - **Un-hold after transient errors** (without re-entering secrets): `folded webhook resume --state /path/to/machine-state <wh_...>`
    - **Rotate key:** Re-run Step 4 with the new key (same URL updates in place; if the URL changed, remove the old `wh_...` binding).
    - **Revoke permanently** (retires the binding and scrubs its URL and secret from disk): `folded webhook remove --state /path/to/machine-state <wh_...>`, then disable or delete the routine in Grok Bot.
@@ -433,7 +434,7 @@ Any user can run Folded Space across one workstation or multiple private devices
 #### Prerequisites per worker device
 
 1. **One Folded server per device:** Initialize a fresh state directory (`folded init --state <DEVICE_STATE>`) and run `folded serve` on each device. Host the nexus on `<PRIMARY_HOST>` (`folded nexus create`) and join any additional devices over private HTTPS (`folded nexus join --state <SECONDARY_STATE> --nexus <NEXUS_ID> --url https://<PRIMARY_HOST>:8443`).
-2. **Pinned Harness + natively signed-in CLIs:** Install [Harness `v0.3.1`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.1) on each device that will run native workers, sign in natively to the vendor CLIs you want to use, and generate/qualify `<DEVICE_STATE>/harness.json` with `folded harness pin --state <DEVICE_STATE> --harness-repo <HARNESS_PATH> --qualify ... --apply` (including `create`, `deliver`, `observe`, `stop`, `activity`, `trace`, `inventory`, and features such as `shared_revival` and `trust_apply` after qualifying each vendor on that host).
+2. **Pinned Harness + natively signed-in CLIs:** Install [Harness `v0.3.2`](https://github.com/wolfmcnally/harness/releases/tag/v0.3.2) on each device that will run native workers, sign in natively to the vendor CLIs you want to use, and generate/qualify `<DEVICE_STATE>/harness.json` with `folded harness pin --state <DEVICE_STATE> --harness-repo <HARNESS_PATH> --qualify ... --apply` (including `create`, `deliver`, `observe`, `stop`, `activity`, `trace`, `inventory`, and features such as `shared_revival` and `trust_apply` after qualifying each vendor on that host).
 3. **Optional Fenric relay:** Install [Fenric](https://github.com/wolfmcnally/fenric) on worker devices if you want interactive permission or question dialogs forwarded directly to the operator's browser (coordinators relay the Fenric URL to the human operator rather than approving it themselves).
 4. **Publish machine & project constitutional files (`operator_guide`):** Local native workers automatically read their device's and project's constitutional files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), but remote coordinators (such as a ChatGPT Dot, Grok Bot, or a coordinator on another device) cannot read local host filesystems directly. On each device, explicitly publish that device's constitutional files and allowlisted project roots via the preview-by-default local CLI (read-only over MCP; never writable remotely):
 
