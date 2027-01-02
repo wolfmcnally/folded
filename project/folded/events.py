@@ -138,12 +138,13 @@ _MAX_RETIRED_SUBSCRIPTIONS = 100
 
 
 def _is_active(sub: dict, now: float) -> bool:
-    return sub["status"] not in _RETIRED_STATUSES and sub["expires"] > now
+    expires = sub.get("expires")
+    return sub["status"] not in _RETIRED_STATUSES and (expires is None or expires > now)
 
 
 def _prune_retired(data: dict, now: float) -> None:
     retired = [
-        (row.get("expires", 0), sid) for sid, row in data.items() if not _is_active(row, now)
+        (row.get("expires") or 0, sid) for sid, row in data.items() if not _is_active(row, now)
     ]
     if len(retired) <= _MAX_RETIRED_SUBSCRIPTIONS:
         return
@@ -244,21 +245,22 @@ class EventSource:
 
     def _post(self, subscription: dict, event_id: str, body: bytes) -> tuple[int, bytes]:
         now = self.clock()
-        keys = [subscription["secret"]]
-        if subscription.get("old_secret") and now < subscription["rotation_until"]:
-            keys.append(subscription["old_secret"])
         timestamp = int(now)
-        return self.transport.post(
-            subscription["url"],
-            {
-                "Content-Type": "application/json",
-                "webhook-id": event_id,
-                "webhook-timestamp": str(timestamp),
-                "webhook-signature": signature(keys, event_id, timestamp, body),
-                "X-MCP-Subscription-Id": subscription["id"],
-            },
-            body,
-        )
+        auth = subscription.get("auth", "standard-webhooks")
+        headers = {
+            "Content-Type": "application/json",
+            "webhook-id": event_id,
+            "webhook-timestamp": str(timestamp),
+            "X-MCP-Subscription-Id": subscription["id"],
+        }
+        if auth == "bearer":
+            headers["Authorization"] = "Bearer " + subscription["secret"]
+        else:
+            keys = [subscription["secret"]]
+            if subscription.get("old_secret") and now < subscription["rotation_until"]:
+                keys.append(subscription["old_secret"])
+            headers["webhook-signature"] = signature(keys, event_id, timestamp, body)
+        return self.transport.post(subscription["url"], headers, body)
 
     def subscribe(self, params: dict) -> dict:
         """Grant or refresh, recording each attempt's outcome so an expiry is never silent."""
@@ -383,35 +385,198 @@ class EventSource:
                     }
                 ]
             )[-100:]
-        sub.update(status=reason, expires=min(sub["expires"], self.clock()), pending=None)
+        expires = sub.get("expires")
+        sub.update(
+            status=reason,
+            expires=self.clock() if expires is None else min(expires, self.clock()),
+            pending=None,
+        )
         for field in ("secret", "old_secret", "rotation_until", "url"):
             sub.pop(field, None)
+
+    @staticmethod
+    def _validate_bearer_secret(value: str) -> str:
+        if (
+            not isinstance(value, str)
+            or not 1 <= len(value) <= 4096
+            or any(ord(c) < 33 or ord(c) == 127 for c in value)
+        ):
+            raise DeliveryError(
+                "invalid-request", "Bearer secret must be 1..4096 printable non-whitespace chars"
+            )
+        return value
+
+    @staticmethod
+    def _validate_label(value: str | None) -> str | None:
+        if value is None:
+            return None
+        if (
+            not isinstance(value, str)
+            or not 1 <= len(value) <= 120
+            or any(ord(c) < 32 or ord(c) == 127 for c in value)
+        ):
+            raise DeliveryError("invalid-request", "Webhook label must be 1..120 printable chars")
+        return value
+
+    def _public_subscription(self, sub: dict, now: float) -> dict:
+        expires = sub.get("expires")
+        status = (
+            sub["status"]
+            if sub["status"] == "unsubscribed"
+            else "expired"
+            if expires is not None and expires <= now
+            else sub["status"]
+        )
+        return {
+            "id": sub["id"],
+            "arguments": sub["arguments"],
+            "expires": expires,
+            "status": status,
+            "pending_event": sub["pending"]["event_id"] if sub["pending"] else None,
+            "receipts": sub["receipts"][-20:],
+            "kind": sub.get("kind", "mcp-events"),
+            "label": sub.get("label"),
+        }
+
+    def add_webhook(
+        self,
+        *,
+        nexus_id: str,
+        endpoint_id: str,
+        url: str,
+        secret: str,
+        auth: str = "standard-webhooks",
+        topic_prefix: str | None = None,
+        label: str | None = None,
+    ) -> dict:
+        """Register or update a durable operator-managed coordinator webhook."""
+        if auth not in {"standard-webhooks", "bearer"}:
+            raise DeliveryError(
+                "invalid-request", "Webhook auth must be 'standard-webhooks' or 'bearer'"
+            )
+        clean_label = self._validate_label(label)
+        scope_args = {"nexus_id": nexus_id, "endpoint_id": endpoint_id}
+        if topic_prefix is not None:
+            scope_args["topic_prefix"] = topic_prefix
+        store, _endpoint, arguments = self._scope(scope_args, require_current=True)
+        try:
+            callback_url(url)
+            if auth == "standard-webhooks":
+                secret_key(secret)
+            else:
+                self._validate_bearer_secret(secret)
+        except CallbackError as exc:
+            raise DeliveryError("invalid-request", "Invalid HTTPS callback or signing key") from exc
+        sub_id = "wh_" + hashlib.sha256(canonical([EVENT, arguments, url]).encode()).hexdigest()
+        with self._sub_lock(sub_id):
+            with self.store.locked(create=True) as data:
+                now = self.clock()
+                previous = data.get(sub_id)
+                active_count = sum(1 for row in data.values() if _is_active(row, now))
+                if (
+                    previous is None or not _is_active(previous, now)
+                ) and active_count >= _MAX_ACTIVE_SUBSCRIPTIONS:
+                    raise DeliveryError("invalid-request", "Event subscription limit reached")
+                sub = {
+                    "id": sub_id,
+                    "kind": "operator-webhook",
+                    "auth": auth,
+                    "label": clean_label,
+                    "arguments": arguments,
+                    "url": url,
+                    "secret": secret,
+                    "expires": None,
+                    "status": "active",
+                    "next_at": 0,
+                }
+                if previous and _is_active(previous, now):
+                    sub = {**previous, **sub}
+                    if (
+                        auth == "standard-webhooks"
+                        and previous.get("auth", "standard-webhooks") == "standard-webhooks"
+                        and previous.get("secret")
+                        and previous["secret"] != secret
+                    ):
+                        sub.update(old_secret=previous["secret"], rotation_until=now + 600)
+                    else:
+                        sub.pop("old_secret", None)
+                        sub.pop("rotation_until", None)
+                    sub["pending"] = None
+                    outcome = "webhook-updated"
+                else:
+                    sub.update(
+                        cursor=store.notification_boundary(),
+                        pending=None,
+                        receipts=previous["receipts"] if previous else [],
+                    )
+                    outcome = "webhook-updated" if previous else "webhook-created"
+                data[sub_id] = sub
+                _prune_retired(data, now)
+                self.store.save(data)
+                view = self._public_subscription(sub, now)
+        self.store.record_attempt(
+            {
+                "at": self.clock(),
+                "nexus_id": arguments["nexus_id"],
+                "endpoint_id": arguments["endpoint_id"],
+                "outcome": outcome,
+                "id": sub_id,
+            }
+        )
+        return view
+
+    def remove_webhook(self, sub_id: str) -> dict:
+        """Retire an operator-managed webhook and scrub its URL and secret from disk."""
+        if not isinstance(sub_id, str) or not sub_id.startswith("wh_"):
+            raise DeliveryError("invalid-request", "Expected an operator webhook id (wh_...)")
+        with self._sub_lock(sub_id):
+            with self.store.locked() as data:
+                if data is None or sub_id not in data:
+                    raise DeliveryError("not-found", "Unknown operator webhook")
+                sub = data[sub_id]
+                if sub.get("kind") != "operator-webhook":
+                    raise DeliveryError("invalid-request", "Expected an operator webhook")
+                self._retire(sub, "unsubscribed")
+                now = self.clock()
+                _prune_retired(data, now)
+                self.store.save(data)
+                args = sub["arguments"]
+                view = self._public_subscription(sub, now)
+        self.store.record_attempt(
+            {
+                "at": self.clock(),
+                "nexus_id": args["nexus_id"],
+                "endpoint_id": args["endpoint_id"],
+                "outcome": "webhook-removed",
+                "id": sub_id,
+            }
+        )
+        return view
+
+    def list_webhooks(self, nexus_id: str | None = None) -> list[dict]:
+        """Non-secret operator webhook entries, never exposing callback URLs or secrets."""
+        with self.store.locked() as data:
+            now = self.clock()
+            return [
+                self._public_subscription(sub, now)
+                for sub in (data or {}).values()
+                if sub.get("kind") == "operator-webhook"
+                and (nexus_id is None or sub["arguments"]["nexus_id"] == nexus_id)
+            ]
 
     def status(self, nexus_id: str | None = None) -> dict:
         """Non-secret state only; never expose callback paths, secrets or message bodies."""
         with self.store.locked() as data:
+            now = self.clock()
             return {
-                "now": self.clock(),
+                "now": now,
                 "attempts": [
                     row
                     for row in self.store.attempts()
                     if nexus_id is None or row.get("nexus_id") == nexus_id
                 ][-20:],
                 "subscriptions": [
-                    {
-                        "id": sub["id"],
-                        "arguments": sub["arguments"],
-                        "expires": sub["expires"],
-                        "status": (
-                            sub["status"]
-                            if sub["status"] == "unsubscribed"
-                            else "expired"
-                            if sub["expires"] <= self.clock()
-                            else sub["status"]
-                        ),
-                        "pending_event": sub["pending"]["event_id"] if sub["pending"] else None,
-                        "receipts": sub["receipts"][-20:],
-                    }
+                    self._public_subscription(sub, now)
                     for sub in (data or {}).values()
                     if nexus_id is None or sub["arguments"]["nexus_id"] == nexus_id
                 ],
@@ -438,7 +603,8 @@ class EventSource:
                 )
                 subscriptions = subscriptions[index:] + subscriptions[:index]
             for sub in subscriptions:
-                if sub["expires"] <= now:
+                expires = sub.get("expires")
+                if expires is not None and expires <= now:
                     if sub["status"] not in {"expired", "unsubscribed"}:
                         self._retire(sub, "expired")
                         dirty = True
@@ -542,6 +708,7 @@ class EventSource:
                         "id": sub["id"],
                         "url": sub["url"],
                         "secret": sub["secret"],
+                        "auth": sub.get("auth", "standard-webhooks"),
                         **(
                             {
                                 "old_secret": sub["old_secret"],

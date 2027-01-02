@@ -158,7 +158,7 @@ def test_folded_wait_cli_and_joined_nexus_forwarding(tmp_path, capsys):
             "state": "timeout",
         }
 
-        # Live arrival path through satellite while message is sent on host.
+        # Default unbounded (--timeout 0) arrival path through satellite.
         def send_later():
             time.sleep(0.15)
             env = rpc(
@@ -177,8 +177,6 @@ def test_folded_wait_cli_and_joined_nexus_forwarding(tmp_path, capsys):
                 nid,
                 "--endpoint",
                 receiver["endpoint_id"],
-                "--timeout",
-                "5.0",
             ]
         )
         t.join(timeout=5.0)
@@ -199,4 +197,5 @@ def test_mcp_instructions_sanction_folded_wait_fallback(tmp_path):
     machine = Machine.create(tmp_path / "machine")
     mcp = create_mcp(Client(machine))
     assert "folded wait --nexus <NEXUS_ID> --endpoint <ENDPOINT_ID>" in mcp.instructions
+    assert "--timeout 0" in mcp.instructions
     assert "events_status" in mcp.instructions

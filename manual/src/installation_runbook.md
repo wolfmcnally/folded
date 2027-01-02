@@ -197,7 +197,7 @@ Add `folded-space` to `~/.gemini/config/mcp_config.json` (and `~/.gemini/antigra
 }
 ```
 
-Interactive Antigravity sessions do not yet consume Folded's MCP Events push wake; when `folded` is on `PATH`, Antigravity automatically discovers the sanctioned `folded wait --nexus <NEXUS_ID> --endpoint <ENDPOINT_ID>` background waiter fallback from Folded's MCP server instructions and wakes immediately when coordinator mail arrives without polling on a timer.
+Interactive Antigravity sessions do not yet consume Folded's MCP Events push wake; when `folded` is on `PATH`, Antigravity automatically discovers the sanctioned `folded wait --nexus <NEXUS_ID> --endpoint <ENDPOINT_ID>` background waiter fallback from Folded's MCP server instructions (defaulting to unbounded `--timeout 0` for staying on-call when not expecting another message any time soon, cancellable at any time, or pass `--timeout N` for a bounded wait) and wakes immediately when coordinator mail arrives without polling on a timer.
 
 ### Grok Build
 
@@ -283,6 +283,26 @@ To export a standalone portable plugin bundle (containing `plugin.json`, `mcp.js
 ```
 
 Export refuses an existing directory without modifying its files. Importing a bundle alone neither connects nor grants remote access, and a loopback manifest (`127.0.0.1`) is not reachable from a remote ChatGPT Dot without a tunnel or reachable HTTPS endpoint.
+
+### Connecting Grok Bots over Tailscale and per-bot webhooks
+
+Cloud-hosted **Grok Bots** can participate as first-class Folded coordinators — messaging ChatGPT Dots, local harness workers, and each other — without exposing Folded to the public internet:
+
+1. **Private MCP connectivity (Grok Bot → Folded):** In Grok Bot, open **Connect apps / Integrations → Tailscale → Connect** and authorize your personal tailnet. Add your Folded host's private Tailscale HTTPS MCP URL (for example `https://your-host.tailnet.ts.net:8443/mcp`) as a custom Streamable HTTP MCP server.
+2. **Per-bot coordinator identity:** Register a distinct coordinator on your nexus for each Grok Bot (`create_coordinator`, e.g., one `endpoint_id` per bot).
+3. **Per-bot push wakeup (Folded → specific Grok Bot):** Create a routine with an incoming **Webhook trigger** for that specific bot in Grok Bot, save its signing secret (`whsec_...`) in a private `0600` file on the Folded nexus host, and bind it locally with `folded webhook add` (live-reloaded by the running server within ~1 second; no restart needed):
+
+```sh
+folded webhook add \
+  --state /path/to/machine-state \
+  --nexus <NEXUS_ID> \
+  --endpoint <BOT_ENDPOINT_ID> \
+  --url https://your-grok-bot-webhook-url \
+  --secret-file /path/to/bot-webhook-secret.txt \
+  --label bot-name
+```
+
+Use `folded webhook list --state /path/to/machine-state` (or MCP `events_status`) to inspect non-secret delivery receipts and `folded webhook remove --state /path/to/machine-state <wh_...>` to retire a webhook and scrub its URL and secret from disk. Because each bot has its own coordinator `endpoint_id` and webhook binding, messages addressed to one bot wake only that bot.
 
 ### Optional external MCP tunnels
 

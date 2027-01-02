@@ -530,14 +530,16 @@ class EventReceipt(Record):
 class EventSubscription(Record):
     id: str
     arguments: dict[str, str]
-    expires: float = Field(
-        description="Unix time the grant ends; the subscriber must refresh first."
+    expires: float | None = Field(
+        description="Unix time the grant ends; null for durable operator webhooks."
     )
     status: str = Field(
         description="active, held, scope-unavailable, expired, unsubscribed or callback-gone."
     )
     pending_event: str | None
     receipts: list[EventReceipt]
+    kind: Literal["mcp-events", "operator-webhook"] = "mcp-events"
+    label: str | None = None
 
 
 class EventAttempt(Record):

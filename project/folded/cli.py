@@ -298,12 +298,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     wait.add_argument(
         "--timeout",
         type=float,
-        default=1800.0,
-        help="Total seconds to wait (0.1..86400, default 1800)",
+        default=0.0,
+        help="Total seconds to wait (0 for unbounded default, or 0.1..86400)",
     )
     ack = command("acknowledge")
     ack.add_argument("message_id")
     ack.add_argument("--address", type=_value, required=True)
+    webhook = command(
+        "webhook",
+        "Manage durable local operator-configured coordinator webhooks (e.g. Grok Bots); "
+        "secrets stay in private local event state and are never sent over RPC or MCP",
+    ).add_subparsers(dest="action", required=True)
+    wh_add = webhook.add_parser("add", help="Register or update a durable coordinator webhook")
+    _common(wh_add)
+    wh_add.add_argument("--endpoint", required=True, help="Coordinator endpoint_id UUID")
+    wh_add.add_argument("--url", required=True, help="Public HTTPS webhook trigger URL")
+    secret_src = wh_add.add_mutually_exclusive_group(required=True)
+    secret_src.add_argument(
+        "--secret-file",
+        type=Path,
+        help="Private (0600) file containing the signing secret or bearer token",
+    )
+    secret_src.add_argument(
+        "--secret-stdin",
+        action="store_true",
+        help="Read the signing secret or bearer token from stdin",
+    )
+    wh_add.add_argument(
+        "--auth",
+        choices=["standard-webhooks", "bearer"],
+        default="standard-webhooks",
+        help="Signing/auth mode (default: standard-webhooks with whsec_... HMAC-SHA256)",
+    )
+    wh_add.add_argument("--topic-prefix", default=None, help="Optional topic prefix filter")
+    wh_add.add_argument("--label", default=None, help="Optional non-secret operator label")
+    wh_list = webhook.add_parser("list", help="List operator webhooks (non-secret view)")
+    _common(wh_list)
+    wh_remove = webhook.add_parser("remove", help="Retire an operator webhook and scrub secrets")
+    _common(wh_remove)
+    wh_remove.add_argument("subscription_id", help="Operator webhook ID (wh_...)")
     session = command(
         "session", "Bounded registered-session diagnostics; snapshot attach is explicit"
     ).add_subparsers(dest="action", required=True)
@@ -571,22 +604,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise DeliveryError("invalid-request", "Select the destination --nexus UUID")
             if args.url is not None and args.state is not None:
                 raise DeliveryError("invalid-request", "Pass either --url or --state, not both")
-            if not math.isfinite(args.timeout) or not 0.1 <= args.timeout <= 86400.0:
-                raise DeliveryError("invalid-request", "--timeout must be a number in 0.1..86400")
+            if not math.isfinite(args.timeout) or (
+                args.timeout != 0.0 and not 0.1 <= args.timeout <= 86400.0
+            ):
+                raise DeliveryError(
+                    "invalid-request", "--timeout must be 0 (unbounded) or a number in 0.1..86400"
+                )
             nexus_id = identifier(args.nexus)
             endpoint_id = identifier(args.endpoint)
             if args.state is not None:
                 target_url = Machine.open(args.state).nexus(nexus_id)["url"]
             else:
                 target_url = server_url(args.url or f"http://127.0.0.1:{DEFAULT_PORT}")
-            deadline = time.monotonic() + args.timeout
+            deadline = None if args.timeout == 0.0 else time.monotonic() + args.timeout
             try:
                 while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        outcome = {"state": "timeout", "pending_count": 0}
-                        break
-                    step = min(30.0, max(0.1, remaining))
+                    if deadline is None:
+                        step = 30.0
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            outcome = {"state": "timeout", "pending_count": 0}
+                            break
+                        step = min(30.0, max(0.1, remaining))
                     outcome = rpc(
                         target_url,
                         "inbox.wait",
@@ -612,6 +652,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         elif args.command == "init":
             result = Machine.create(args.state).info()
+        elif args.command == "webhook":
+            from folded.events import EventSource
+
+            source = EventSource(Machine.open(args.state))
+            if args.action == "add":
+                if not args.nexus:
+                    raise DeliveryError("invalid-request", "Select the destination --nexus UUID")
+                if args.secret_file is not None:
+                    sf = args.secret_file
+                    if not sf.is_file() or sf.is_symlink():
+                        raise DeliveryError(
+                            "invalid-request", "Webhook secret file must be a regular file"
+                        )
+                    if sf.stat().st_mode & 0o077:
+                        raise DeliveryError(
+                            "invalid-request",
+                            "Webhook secret file must not be group- or world-accessible (0600)",
+                        )
+                    secret = sf.read_text(encoding="utf-8").strip()
+                else:
+                    secret = sys.stdin.read().strip()
+                result = source.add_webhook(
+                    nexus_id=args.nexus,
+                    endpoint_id=args.endpoint,
+                    url=args.url,
+                    secret=secret,
+                    auth=args.auth,
+                    topic_prefix=args.topic_prefix,
+                    label=args.label,
+                )
+            elif args.action == "list":
+                nexus_filter = identifier(args.nexus) if args.nexus else None
+                result = {"webhooks": source.list_webhooks(nexus_filter)}
+            else:
+                result = source.remove_webhook(args.subscription_id)
         elif args.command == "serve":
             import uvicorn
 
