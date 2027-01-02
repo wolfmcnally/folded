@@ -278,3 +278,137 @@ def test_grok_trust_required_and_fenric_availability_gating_and_push(
     assert "Action: Run shell command — Check repository status — `git status`" in body
     assert "https://main.tail.ts.net:8444/d/grok-2" in body
     assert isinstance(Coordinator(coord["address"]["endpoint_id"]), Coordinator)
+
+
+def test_satellite_grok_fenric_availability_push_poll_and_retry(tmp_path, isolated_environment):
+    host = GrokHost(tmp_path / "host", isolated_environment)
+    host_service = Service(host.machine)
+    nexus_id = host_service.call("nexus.create", {"name": "sat-nx"})["nexus_id"]
+    coord = host_service.call("coordinator.create", {"handle": "coord-a"}, nexus_id)
+
+    sat = GrokHost(tmp_path / "sat", isolated_environment)
+    sat.machine.join(nexus_id, "sat-nx", host.machine.machine_id, "http://127.0.0.1:47437")
+    assert sat.machine.nexus(nexus_id)["path"] is None
+    sat_service = Service(sat.machine)
+
+    sat_thread = Thread(sat.machine.machine_id, "grok", SESSION)
+    host.machine.store(nexus_id).register(sat_thread, "grok-sat-worker", {"cwd": sat.cwd})
+
+    def route_to_host(nx_id, operation, arguments=None, *, deadline=None):
+        return host_service.call(operation, arguments or {}, nx_id)
+
+    sat_service._host_call = route_to_host
+
+    perms_1 = {
+        "schema": "harness.grok-permissions.v1",
+        "resolution": "external-operator-channel",
+        "requests": [
+            {
+                "request_id": 0,
+                "action": {
+                    "toolCallId": "tc-s1",
+                    "title": "Run shell command",
+                    "rawInput": {
+                        "command": "git status",
+                        "description": "Inspect git status",
+                    },
+                },
+                "availability": {
+                    "schema": "fenric.availability.v1",
+                    "interaction_id": "int-sat-1",
+                    "url": "https://secondary.tail.example:8444/d/grok-sat-1",
+                    "expires_at_ms": 9999999999999,
+                    "host_label": "SECONDARY",
+                },
+                "tool_meta": {"tool_name": "run_terminal_command", "read_only": False},
+            }
+        ],
+    }
+
+    # Direct push from satellite delivers once and deduplicates repeat calls.
+    sat_service._notify_fenric_availability(nexus_id, sat_thread, perms_1, handle=None)
+    sat_service._notify_fenric_availability(nexus_id, sat_thread, perms_1, handle=None)
+    inbox = host_service.call("inbox", {"address": coord["address"]}, nexus_id)["messages"]
+    assert len(inbox) == 1
+    assert inbox[0]["envelope"]["topic"] == "approvals/fenric"
+    body = inbox[0]["envelope"]["body"]
+    assert "Worker grok-sat-worker" in body
+    assert "(request #0)" in body
+    assert "Action: Run shell command — Inspect git status — `git status`" in body
+    assert "https://secondary.tail.example:8444/d/grok-sat-1" in body
+
+    # Transient host RPC error does not mark the interaction_id as notified; retry delivers it.
+    perms_retry = {
+        "schema": "harness.grok-permissions.v1",
+        "resolution": "external-operator-channel",
+        "requests": [
+            {
+                "request_id": 1,
+                "availability": {
+                    "schema": "fenric.availability.v1",
+                    "interaction_id": "int-sat-retry",
+                    "url": "https://secondary.tail.example:8444/d/grok-sat-retry",
+                    "expires_at_ms": 9999999999999,
+                    "host_label": "SECONDARY",
+                },
+            }
+        ],
+    }
+
+    def fail_accept(nx_id, operation, arguments=None, *, deadline=None):
+        if operation == "accept":
+            raise DeliveryError("unavailable", "transient-blip")
+        return host_service.call(operation, arguments or {}, nx_id)
+
+    sat_service._host_call = fail_accept
+    sat_service._notify_fenric_availability(nexus_id, sat_thread, perms_retry, handle=None)
+    assert len(host_service.call("inbox", {"address": coord["address"]}, nexus_id)["messages"]) == 1
+
+    sat_service._host_call = route_to_host
+    sat_service._notify_fenric_availability(nexus_id, sat_thread, perms_retry, handle=None)
+    assert len(host_service.call("inbox", {"address": coord["address"]}, nexus_id)["messages"]) == 2
+
+    # Background satellite tick polls tracked non-hosted workers and pushes new approvals.
+    key = (nexus_id, sat_thread.session_id)
+    sat_service._active_agy_approvals.add(key)
+    sat_service._satellite_agy_approvals[key] = sat_thread
+    perms_2 = {
+        "schema": "harness.grok-permissions.v1",
+        "resolution": "external-operator-channel",
+        "requests": [
+            {
+                "request_id": 2,
+                "availability": {
+                    "schema": "fenric.availability.v1",
+                    "interaction_id": "int-sat-2",
+                    "url": "https://secondary.tail.example:8444/d/grok-sat-2",
+                    "expires_at_ms": 9999999999999,
+                    "host_label": "SECONDARY",
+                },
+            }
+        ],
+    }
+    sat_service.native.diagnostic = lambda op, thread, route, deadline=None: {
+        "status": "ok",
+        "data": {"activity": {"state": "awaiting_approval"}, "permissions": perms_2},
+    }
+    sat_service.tick()
+    inbox_after_poll = host_service.call("inbox", {"address": coord["address"]}, nexus_id)[
+        "messages"
+    ]
+    assert len(inbox_after_poll) == 3
+    assert (
+        "https://secondary.tail.example:8444/d/grok-sat-2"
+        in inbox_after_poll[2]["envelope"]["body"]
+    )
+    assert key in sat_service._active_agy_approvals
+
+    # Once the worker returns to idle, satellite polling drops it from active tracking.
+    sat_service._approval_probe_next[key] = 0.0
+    sat_service.native.diagnostic = lambda op, thread, route, deadline=None: {
+        "status": "ok",
+        "data": {"activity": {"state": "idle"}, "permissions": None},
+    }
+    sat_service.tick()
+    assert key not in sat_service._active_agy_approvals
+    assert key not in sat_service._satellite_agy_approvals

@@ -439,6 +439,7 @@ class Service:
         self._machine_last_sweep: dict[str, Any] | None = None
         self._notified_approvals: set[tuple[str, str, str]] = set()
         self._active_agy_approvals: set[tuple[str, str]] = set()
+        self._satellite_agy_approvals: dict[tuple[str, str], Thread] = {}
         self._approval_probe_next: dict[tuple[str, str], float] = {}
         self._inbox_cond = threading.Condition()
         self._inbox_waiters = 0
@@ -1184,8 +1185,10 @@ class Service:
                 key = (nexus_id, target_thread.session_id)
                 if act_state in {"executing", "awaiting_approval"}:
                     self._active_agy_approvals.add(key)
+                    self._satellite_agy_approvals[key] = target_thread
                 else:
                     self._active_agy_approvals.discard(key)
+                    self._satellite_agy_approvals.pop(key, None)
                     self._approval_probe_next.pop(key, None)
             self._notify_fenric_availability(
                 nexus_id,
@@ -1256,21 +1259,39 @@ class Service:
             return
         try:
             nexus = self.machine.nexus(nexus_id)
-            if not nexus.get("path"):
-                return
-            store = self.machine.store(nexus_id)
         except DeliveryError:
             return
-        if handle is None:
+        is_host = bool(nexus.get("path"))
+        store = None
+        if is_host:
             try:
-                endpoint = store.lookup(thread.as_dict())
-                if isinstance(endpoint, dict) and isinstance(endpoint.get("handle"), str):
-                    handle = endpoint["handle"]
+                store = self.machine.store(nexus_id)
             except DeliveryError:
-                pass
+                return
+            if handle is None:
+                try:
+                    endpoint = store.lookup(thread.as_dict())
+                    if isinstance(endpoint, dict) and isinstance(endpoint.get("handle"), str):
+                        handle = endpoint["handle"]
+                except DeliveryError:
+                    pass
+            participant_rows = store.participants()
+        else:
+            try:
+                participant_rows = self._host_call(
+                    nexus_id, "participants", {}, deadline=time.monotonic() + 4.0
+                )["participants"]
+            except DeliveryError:
+                return
+            if handle is None:
+                target_dict = thread.as_dict()
+                for row in participant_rows:
+                    if row.get("address") == target_dict and isinstance(row.get("handle"), str):
+                        handle = row["handle"]
+                        break
         coordinators = [
             Coordinator(row["address"]["endpoint_id"])
-            for row in store.participants()
+            for row in participant_rows
             if isinstance(row.get("address"), dict) and "endpoint_id" in row["address"]
         ]
         if not coordinators:
@@ -1291,9 +1312,6 @@ class Service:
             dedupe_key = (nexus_id, thread.session_id, avail["interaction_id"])
             if dedupe_key in self._notified_approvals:
                 continue
-            if len(self._notified_approvals) >= 1024:
-                self._notified_approvals.clear()
-            self._notified_approvals.add(dedupe_key)
             action_summary = self._fenric_action_summary(row)
             request_id = row.get("request_id")
             payload = {
@@ -1319,21 +1337,47 @@ class Service:
             lines.append(f"Open in browser: {avail['url']}")
             lines.append(canonical(payload))
             body = "\n".join(lines)
+            delivered_any = False
             for coord in coordinators:
                 try:
-                    envelope = Envelope(
-                        nexus_id=nexus_id,
-                        sender=thread,
-                        to=coord,
-                        body=body,
-                        sent_at=utc_now(),
-                        nonce=str(uuid4()),
-                        topic="approvals/fenric",
-                    )
-                    store.accept(envelope)
-                    self.notify_inbox_waiters()
+                    if is_host and store is not None:
+                        envelope = Envelope(
+                            nexus_id=nexus_id,
+                            sender=thread,
+                            to=coord,
+                            body=body,
+                            sent_at=utc_now(),
+                            nonce=str(uuid4()),
+                            topic="approvals/fenric",
+                        )
+                        store.accept(envelope)
+                        self.notify_inbox_waiters()
+                        delivered_any = True
+                    else:
+                        envelope_dict = self._host_call(
+                            nexus_id,
+                            "prepare",
+                            {
+                                "sender": thread.as_dict(),
+                                "to": coord.as_dict(),
+                                "body": body,
+                                "topic": "approvals/fenric",
+                            },
+                            deadline=time.monotonic() + 4.0,
+                        )
+                        self._host_call(
+                            nexus_id,
+                            "accept",
+                            {"envelope": envelope_dict},
+                            deadline=time.monotonic() + 4.0,
+                        )
+                        delivered_any = True
                 except DeliveryError:
                     pass
+            if delivered_any:
+                if len(self._notified_approvals) >= 1024:
+                    self._notified_approvals.clear()
+                self._notified_approvals.add(dedupe_key)
 
     @staticmethod
     def _discover_options(args: dict) -> tuple[dict, float]:
@@ -1751,7 +1795,7 @@ class Service:
         before the launch fence reports not-started, any later failure is unconfirmed."""
         token = args["reservation"]
         try:
-            return self.native.start(
+            started = self.native.start(
                 args["harness"],
                 args["cwd"],
                 args.get("route", {}),
@@ -1761,6 +1805,22 @@ class Service:
                 reservation=token,
                 nexus_id=args.get("nexus_id"),
             )
+            if (
+                isinstance(started, dict)
+                and started.get("state") == "created"
+                and args.get("nexus_id")
+            ):
+                addr = started.get("address")
+                if (
+                    isinstance(addr, dict)
+                    and addr.get("harness") in {"agy", "grok"}
+                    and isinstance(addr.get("session_id"), str)
+                ):
+                    key = (identifier(args["nexus_id"]), addr["session_id"])
+                    self._active_agy_approvals.add(key)
+                    self._satellite_agy_approvals[key] = Thread(**addr)
+                    self._approval_probe_next[key] = self._clock() + 2.0
+            return started
         except TrustUncertain as exc:
             return {
                 "state": "trust-uncertain",
@@ -2193,6 +2253,10 @@ class Service:
             raise DeliveryError(
                 "unavailable", "Native delivery custody reads exceeded their budget"
             )
+        if thread.harness in {"agy", "grok"}:
+            key = (nexus_id, thread.session_id)
+            self._active_agy_approvals.add(key)
+            self._satellite_agy_approvals[key] = thread
         return self.native.deliver(
             nexus_id, thread, endpoint["route"], args["attempt"], messages
         ).as_dict()
@@ -2552,7 +2616,12 @@ class Service:
                 if not nexus_id:
                     raise DeliveryError("invalid-request", "Remote worker stop requires a NexusID")
                 return self._node(nexus_id, endpoint, operation, {})
-            return self.native.stop(endpoint)
+            stopped = self.native.stop(endpoint)
+            for key in [k for k in self._active_agy_approvals if k[1] == endpoint.session_id]:
+                self._active_agy_approvals.discard(key)
+                self._satellite_agy_approvals.pop(key, None)
+                self._approval_probe_next.pop(key, None)
+            return stopped
         if not nexus_id:
             raise DeliveryError("invalid-request", "Select an explicit NexusID for this operation")
         nexus_id = identifier(nexus_id)
@@ -2987,7 +3056,9 @@ class Service:
             return
         now = self._clock()
         probed = 0
+        hosted_nexuses: set[str] = set()
         for (nexus_id, _), store, thread in work:
+            hosted_nexuses.add(nexus_id)
             if self.stopping.is_set() or probed >= 2:
                 return
             if (
@@ -3017,6 +3088,7 @@ class Service:
                     act_state = act.get("state") if isinstance(act, dict) else None
                     if act_state not in {"executing", "awaiting_approval"}:
                         self._active_agy_approvals.discard(key)
+                        self._satellite_agy_approvals.pop(key, None)
                         self._approval_probe_next.pop(key, None)
                     self._notify_fenric_availability(
                         nexus_id,
@@ -3026,9 +3098,75 @@ class Service:
                     )
                 else:
                     self._active_agy_approvals.discard(key)
+                    self._satellite_agy_approvals.pop(key, None)
                     self._approval_probe_next.pop(key, None)
             except DeliveryError:
                 self._active_agy_approvals.discard(key)
+                self._satellite_agy_approvals.pop(key, None)
+                self._approval_probe_next.pop(key, None)
+        for key, thread in list(self._satellite_agy_approvals.items()):
+            if self.stopping.is_set() or probed >= 2:
+                return
+            nexus_id, _ = key
+            if nexus_id in hosted_nexuses:
+                self._satellite_agy_approvals.pop(key, None)
+                continue
+            if key not in self._active_agy_approvals:
+                self._satellite_agy_approvals.pop(key, None)
+                continue
+            if (
+                thread.harness not in {"agy", "grok"}
+                or thread.machine_id != self.machine.machine_id
+                or not self.native.vendor.has_feature(thread.harness, "fenric_availability")
+            ):
+                self._active_agy_approvals.discard(key)
+                self._satellite_agy_approvals.pop(key, None)
+                self._approval_probe_next.pop(key, None)
+                continue
+            if now < self._approval_probe_next.get(key, 0.0):
+                continue
+            self._approval_probe_next[key] = now + 5.0
+            probed += 1
+            try:
+                endpoint = self._host_call(
+                    nexus_id,
+                    "lookup",
+                    {"value": thread.as_dict()},
+                    deadline=time.monotonic() + 2.0,
+                )
+            except DeliveryError as exc:
+                if exc.reason in {"not-found", "unknown-destination", "foreign-nexus"}:
+                    self._active_agy_approvals.discard(key)
+                    self._satellite_agy_approvals.pop(key, None)
+                    self._approval_probe_next.pop(key, None)
+                continue
+            try:
+                obs = self.native.diagnostic(
+                    "observe",
+                    thread,
+                    endpoint["route"],
+                    deadline=time.monotonic() + 2.0,
+                )
+                if obs.get("status") == "ok" and isinstance(obs.get("data"), dict):
+                    act = obs["data"].get("activity")
+                    act_state = act.get("state") if isinstance(act, dict) else None
+                    if act_state not in {"executing", "awaiting_approval"}:
+                        self._active_agy_approvals.discard(key)
+                        self._satellite_agy_approvals.pop(key, None)
+                        self._approval_probe_next.pop(key, None)
+                    self._notify_fenric_availability(
+                        nexus_id,
+                        thread,
+                        obs["data"].get("permissions"),
+                        handle=endpoint.get("handle"),
+                    )
+                else:
+                    self._active_agy_approvals.discard(key)
+                    self._satellite_agy_approvals.pop(key, None)
+                    self._approval_probe_next.pop(key, None)
+            except DeliveryError:
+                self._active_agy_approvals.discard(key)
+                self._satellite_agy_approvals.pop(key, None)
                 self._approval_probe_next.pop(key, None)
 
     @staticmethod
