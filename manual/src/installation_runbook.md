@@ -225,21 +225,68 @@ Grok Build also discovers MCP servers from `~/.claude.json` and `.mcp.json` when
 
 Existing native sessions (and hosted MCP clients such as ChatGPT's FoldedSpace plugin) may cache their previous MCP tool list until restarted or refreshed after adding the server or upgrading Folded.
 
-### FoldedSpace ChatGPT plugin export
+### Connecting ChatGPT and a ChatGPT Dot
 
-To export a fresh portable ChatGPT plugin bundle (containing `plugin.json`, `mcp.json` and `README.md`) into a new directory without installing or deploying it:
+A **ChatGPT Dot** can act as your single Chief-of-Staff / Factotum across harnesses and machines by connecting to your Folded MCP server as a custom ChatGPT plugin/connector. Availability of custom MCP connectors, tunnels and Dot plugin settings depends on your OpenAI account, workspace role and client surface.
+
+#### 1. Expose Folded `/mcp` privately (recommended: OpenAI Secure MCP Tunnel)
+
+Folded has no application-level authentication or multi-tenant boundary — **never expose an unauthenticated Folded `/mcp` endpoint to the public internet.** For a private host, use [OpenAI Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels):
+
+- Create a tunnel in OpenAI **Tunnels management** (`https://platform.openai.com/settings/organization/tunnels`) and provision a runtime key with **Tunnels Read + Use** (keep keys in environment variables, never literal values in config files).
+- Configure `tunnel-client` to forward from the outbound tunnel to your local Folded HTTP MCP server (for example `http://127.0.0.1:47437/mcp` using the `sample_mcp_remote_no_auth` profile pattern):
+
+```sh
+tunnel-client init --sample sample_mcp_remote_no_auth --profile folded-space --tunnel-id tunnel_... --mcp-server-url http://127.0.0.1:47437/mcp
+```
+
+```sh
+tunnel-client doctor --profile folded-space --explain
+```
+
+- Start the tunnel client and keep **both** Folded and `tunnel-client` running during connector creation, discovery and every subsequent MCP call from ChatGPT. Alternatively, if you connect via a direct HTTPS endpoint instead of a tunnel, enforce real TLS and access controls/authentication at your reverse proxy rather than leaving `/mcp` publicly unauthenticated.
+
+#### 2. Add the FoldedSpace connector in ChatGPT and enable it on your Dot
+
+Using ChatGPT's documented custom-MCP flow ([Connecting custom MCP servers in ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt), [Plugins in ChatGPT](https://help.openai.com/en/articles/20001256-plugins-in-chatgpt), [Getting started with your Dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)):
+
+1. In the ChatGPT web UI, open **Plugins → `+` → Add custom MCP server** (Developer Mode is not required for this route).
+2. Name the plugin **FoldedSpace** and choose the connection method:
+   - Select **Tunnel** and pick your authorized workspace tunnel when using OpenAI Secure MCP Tunnel, or
+   - Enter your authenticated reachable HTTPS `/mcp` endpoint when using direct HTTPS.
+3. Configure any authentication required by your server/proxy, review the risk disclosure, create the plugin, inspect the discovered `folded-space` actions, and install/enable it.
+4. On your **Dot**, open **Customize → Plugins** and ensure **FoldedSpace** is enabled (app authorization is shared with ChatGPT across supported surfaces).
+
+#### 3. Bootstrap your Dot as Factotum
+
+1. Run a harmless read-only check from ChatGPT/Dot first (`guide`, `nexuses`, `machine_inventory`) to confirm tunnel health, workspace binding and tool availability before any writes or worker launches.
+2. Create one stable coordinator inbox for your Dot with `create_coordinator` on your chosen nexus (or reuse its existing coordinator). Record the resulting `nexus_id` and `endpoint_id` in both your Dot's custom instructions and each local harness's [global instructions](#global-instructions-for-agents).
+3. In your Dot's custom instructions, keep general operating rules rather than secrets or hard-coded tool contracts:
+   - Call `guide` as the canonical source of current Folded tool rules and limits.
+   - Keep the nexus and coordinator `endpoint_id` stable across sessions.
+   - Distinguish transport receipts (`delivered` / `uncertain`) from native execution and from a completed deliverable; check bounded read-only status before starting new work and avoid duplicate submissions.
+   - Respect operator scope and approval boundaries: never use worker routing to sidestep a denied action, never forward secrets, and relay any Fenric approval URLs directly to the operator rather than attempting to approve them.
+   - Ask the operator before consequential writes or unattended launches, and confirm a small authorized synthetic task end-to-end before delegating real work.
+
+#### 4. Refreshing tools after Folded upgrades
+
+Whenever you upgrade Folded to a release that adds or updates MCP tools or schemas (for example adding a new harness such as `grok`), open your FoldedSpace plugin/workspace settings in ChatGPT and refresh the plugin actions/tool catalog (see [Connect ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt)). Allow brief propagation, then verify the updated behavior with a read-only check such as `machine_inventory` — seeing a new tool or provider listed in the schema does not by itself prove that a host has qualified it in `harness.json`.
+
+#### Portable FoldedSpace bundle export
+
+To export a standalone portable plugin bundle (containing `plugin.json`, `mcp.json` and `README.md`) into a new directory without installing or deploying it:
 
 ```sh
 ./bin/python -m folded.cli plugin --output /tmp/FoldedSpace --url https://your-server.example
 ```
 
-Export refuses an existing directory without modifying its files. Verify that the exported `mcp.json` URL and `README.md` access notes match your actual reachable HTTPS endpoint before connecting it in ChatGPT.
+Export refuses an existing directory without modifying its files. Importing a bundle alone neither connects nor grants remote access, and a loopback manifest (`127.0.0.1`) is not reachable from a remote ChatGPT Dot without a tunnel or reachable HTTPS endpoint.
 
 ### Optional external MCP tunnels
 
-If you connect a remote client such as ChatGPT to your Folded MCP endpoint through an optional external tunnel such as OpenAI Secure MCP Tunnel, treat that tunnel as a separate component outside Folded Space. Folded does not install, manage, supervise or restart external tunnel clients, and an ordinary background tunnel process may exit during a host logout or reboot even when Folded itself restarts and remains healthy.
+Treat an external tunnel client such as OpenAI Secure MCP Tunnel (`tunnel-client`) as a separate component outside Folded Space. Folded does not install, manage, supervise or restart external tunnel clients, and an ordinary background tunnel process may exit during a host logout or reboot even when Folded itself restarts and remains healthy.
 
-To separate Folded health from tunnel connectivity, check Folded's own `/health` endpoint on the host first; if Folded responds normally while remote MCP clients cannot reach it, inspect the tunnel client's own status and health endpoints rather than restarting Folded or its workers. For reboot recovery or service supervision, consult the tunnel provider's supported operator guidance and verify both Folded `/health` and external tunnel readiness after login or reboot while respecting any intentional operator stop or park.
+To separate Folded health from tunnel connectivity, check Folded's own `/health` endpoint on the host first; if Folded responds normally while ChatGPT or your Dot cannot reach it, inspect the tunnel client's `/healthz`, `/readyz` and status commands rather than restarting Folded or its workers. For reboot recovery or service supervision, follow the tunnel provider's supported operator guidance and verify both Folded `/health` and tunnel readiness after login or reboot while respecting any intentional operator stop or park.
 
 ## Ordinary public source releases
 

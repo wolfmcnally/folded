@@ -14,7 +14,7 @@
 
 Nexus-owned queues retain messages through disconnection in a trusted environment and expose delivery evidence without interpreting completion of requested work. The ChatGPT plugin is **FoldedSpace**, its MCP server is **folded-space**, and the package and CLI are `folded`. Supported native harnesses are **Claude Code**, **OpenAI Codex**, **Antigravity (AGY)** and **Grok Build**; see [supported harnesses](manual/src/index.md#supported-harnesses) for exact per-harness capabilities and limits.
 
-See [direct MCP setup for supported harnesses](manual/src/installation_runbook.md#direct-mcp-setup-for-supported-harnesses) to connect Claude Code, OpenAI Codex, Antigravity and Grok Build directly to `folded-space`, and [global instructions for agents](manual/src/installation_runbook.md#global-instructions-for-agents) for a minimal example you can copy into your harnesses.
+See [direct MCP setup for supported harnesses](manual/src/installation_runbook.md#direct-mcp-setup-for-supported-harnesses) to connect Claude Code, OpenAI Codex, Antigravity and Grok Build directly to `folded-space`, [connecting ChatGPT and a ChatGPT Dot](manual/src/installation_runbook.md#connecting-chatgpt-and-a-chatgpt-dot) to connect your Factotum over OpenAI Secure MCP Tunnel or HTTPS, and [global instructions for agents](manual/src/installation_runbook.md#global-instructions-for-agents) for a minimal example you can copy into your harnesses.
 
 ![Folded Space: one Chief-of-Staff coordinates agents across harnesses and devices; agents can also message, start, and steer each other through a shared nexus in a trusted environment.](docs/folded-space-overview.png)
 
